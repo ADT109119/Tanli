@@ -106,7 +106,9 @@ def _from_llm(pb: dict, src: str) -> PlaybookDoc:
         owasp=str(pb.get("owasp", "")), target_type=str(pb.get("target_type", "")),
         phase=str(pb.get("phase", "")),
         payload_policy=str(pb.get("payload_policy", "benign")),
-        summary=summary, steps=steps, source=src, executable=True)
+        summary=summary, steps=steps, source=src, executable=True,
+        # 遺漏此欄會令 11 本 LLM 劇本的安全旗標集體消失(agy 六審 BUG-01)
+        side_effect_free=str(pb.get("side_effect_free", "未宣告")))
 
 
 def _from_method(pb: dict, src: str) -> PlaybookDoc:

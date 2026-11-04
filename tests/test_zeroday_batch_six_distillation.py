@@ -17,17 +17,21 @@ BATCH_SIX = ["web-048", "web-049", "web-045", "web-046", "web-047",
              "web-032", "web-026", "web-042", "web-020"]
 
 # 每本子的紅線句必須落在 render 的可見區間(每步前 260 字/summary 前 400 字)
+# 斷言片段必須具備語義完整性:只寫「嚴禁」會讓任何無關句子通過,失去守門意義。
 REDLINES = {
-    "web-048": ["嚴禁構造", "嚴禁實際組鏈", "不得寫成", "多個外形特徵同時成立"],
-    "web-049": ["嚴禁送出任何改變金額、退款或下單的請求", "嚴禁送出任何改價",
-                "退款金額不得超過原訂單", "負數可由外部輸入"],
-    "web-045": ["嚴禁試任何口令", "web-032", "受測組織"],
-    "web-046": ["全數回絕≠安全", "嚴禁", "pending-approval"],
-    "web-047": ["嚴禁", "租戶", "品牌總部"],
+    "web-048": ["嚴禁構造或投遞任何 payload", "嚴禁實際組鏈", "不得寫成『可偽造管理憑證』",
+                "多個外形特徵同時成立", "MAC verification failed", "視同投遞真實攻擊 payload"],
+    "web-049": ["嚴禁向任何生產環境端點發送包含負數、零值", "嚴禁向購物車、金額試算或結算端點",
+                "退款金額不得超過原訂單", "負數可由外部輸入", "Math.max(0, total)",
+                "嚴禁虛報為 Medium"],
+    "web-045": ["嚴禁試任何口令", "web-032", "受害方能力分層"],
+    "web-046": ["全數回絕≠安全", "前端角色宣稱差分", "pending-approval"],
+    "web-047": ["嚴禁跨租戶實讀", "租戶邊界=門市", "品牌總部"],
     "web-032": ["嚴禁把文件線索升級為實際登入驗證", "一次性全員強制改密"],
-    "web-026": ["嚴禁以『驗證鎖定機制是否存在』為名", "批量鎖定"],
-    "web-042": ["嚴禁為", "未經探測"],
-    "web-020": ["可推面", "不得以樣本數量冒充可枚舉面"],
+    "web-026": ["嚴禁以『驗證鎖定機制是否存在』為名", "批量鎖定", "嚴禁使用任何現存真實帳號"],
+    "web-042": ["嚴禁為『驗證同源性』去探測", "未經探測"],
+    "web-020": ["可推面", "不得以樣本數量冒充可枚舉面", "嚴禁對推導出的 ID 區間做任何批量遍歷",
+                "理論編碼空間", "預期有效母體"],
 }
 
 # 出現即需人工確認的副作用語彙(應只出現在禁止句裡)
@@ -47,12 +51,26 @@ def test_新增兩本劇本入庫且為方法論型():
         assert not d.executable and d.payload_policy == "methodology-only"
 
 
-def test_本批本子全數宣告零副作用():
+def test_安全旗標出現在render元資料列():
+    """side_effect_free 必須以欄位形式出現在 render(不受 summary 400 字截斷影響)。
+    值本身要誠實:web-048 會發送無效標記觸發伺服器解析例外,誠實宣告為 False。"""
     lib = _lib()
+    honest = {"web-048": "False"}          # 有主動探測,不宣稱零副作用
     for did in BATCH_SIX:
         d = get_by_id(lib, did)
         assert d is not None, f"{did} 未入庫"
-        assert "side_effect_free=True" in d.render(), f"{did} 未宣告 side_effect_free=True"
+        want = honest.get(did, "True")
+        assert f"side_effect_free={want}" in d.render(), (
+            f"{did} 的 side_effect_free 旗標未以誠實值 {want} 出現在 render 元資料列")
+
+
+def test_llm劇本也帶安全旗標():
+    """agy 六審 BUG-01:_from_llm 若漏指派欄位,11 本 LLM 劇本旗標會集體消失。"""
+    lib = _lib()
+    ex = [d for d in lib if d.executable]
+    assert ex, "應有執行型 LLM 劇本"
+    for d in ex:
+        assert d.side_effect_free not in ("", None), f"{d.id} 安全旗標遺失"
 
 
 def test_web048_反序列化為全新族():
@@ -116,7 +134,8 @@ def test_無副作用指令殘留():
 def test_去識別化無殘留():
     """本批本子不得含可反向關聯受害站的識別資訊。"""
     lib = _lib()
-    banned = ("nreg.", "gov.tw", "http://", "https://", ".edu.tw")
+    banned = ("gov.tw", "gov.tw/", "http://", "https://", ".edu.tw", ".org.tw",
+              ".com.tw", ".ne.tw", ".mil.tw", "ZD-", "nreg.")
     bad = []
     for did in BATCH_SIX:
         text = get_by_id(lib, did).render()
