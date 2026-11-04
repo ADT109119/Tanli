@@ -5,7 +5,6 @@ target_type: web_service
 phase: inject
 payload_policy: methodology-only
 side_effect_free: true
-
 summary: >
   操作者文件提煉(三形態對照表)。XSS 本質:伺服器對未信任輸入的渲染打破了 HTML
   解析上下文邊界,瀏覽器無法區分開發者腳本與注入腳本——注入碼享有 Origin 下
@@ -18,7 +17,6 @@ summary: >
   防禦核心(文件):上下文相關輸出轉義(HTML body/屬性/JS 字面量/URL/CSS 各自對應
   編碼)、CSP 禁未 nonce 內聯腳本+eval、Cookie HttpOnly 杜絕 DOM 竊取會話。
   web-013 管 sanitizer 組件層,本劇本管「渲染邊界」全景,二者互補。
-
 steps:
   - recon: "Source/Sink 盤點(被動):從 JS bundle 找危險 sink——innerHTML/outerHTML/document.write/eval/setTimeout 字串參數/location 操縱;URL 參數、hash、postMessage 監聽器為 Source 清單。DOM 型 XSS 是『讀碼就能發現』的漏洞,零互動成本。"
   - recon: "教育/社團/活動報名類系統的常見儲存點清單(公開通報案例顯示此族群反覆中招):申請備註/感言/需求說明/補件說明/申覆理由等外部可提交自由文字欄、附件上傳的檔名(顯示時常未轉義)、富文本(WYSIWYG)編輯器欄位(表單過濾≠編輯器產出過濾;編輯器產出面若為第三方內嵌元件,轉 web-043 做元件面盤點與 connector 輔助端點檢查)、簽到欄、社團/活動名稱與簡介——這些外部輸入最終都渲染在『管理面板』上下文裡,正是權限層最高的觸發環境。注意角色方向:審核意見欄是審核者寫給申請者看的,其威脅方向相反(渲染於學生端),盤點時別混入外部輸入清單。"

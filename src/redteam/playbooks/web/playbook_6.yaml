@@ -5,7 +5,6 @@ target_type: web_service
 phase: inject
 payload_policy: methodology-only
 side_effect_free: false
-
 summary: >
   注入攻擊的底層原理(操作者文件提煉):直譯器在 AST 生成階段無法區分
   『開發者預定義指令』與『外部純文字資料』——未參數化的字串拼接讓輸入中的
@@ -18,7 +17,6 @@ summary: >
   從資料洩漏躍升為接管。唯一架構級解法:參數化查詢(編譯與填值分離,
   參數永不進語法解析)。自動化(sqlmap)保留,但本劇本強調其產出僅為 CANDIDATE,
   須人工證據鏈覆核。
-
 steps:
   - recon: "枚舉輸入面:端點、登入表單、查詢參數、表單欄位、Cookie 值、HTTP 標頭(Referer/X-Forwarded-For 常被拼進日誌 SQL)。注意區分兩條信任鏈:標頭被拼進 SQL(本劇本)vs 標頭被直接當『用戶端身分』採信(轉發頭信任缺陷,屬 web-040 族)——同一個 X-Forwarded-For 可能同時踩兩條,發現其一要交叉檢查另一條。"
   - recon: "內容端點優先佇列(legacy／外包站紀律):先建佇列再探測——枚舉所有 id/no/sn/code 語義參數與『列表→詳情』配對(公告/最新消息/活動明細一類內容端點是注入高發區),逐支入列探測,嚴禁全站盲掃;與上游分診矩陣(web-042)串接,暴露面(.git/.env)先掃完再回來打注入佇列。"

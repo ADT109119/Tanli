@@ -61,6 +61,10 @@ class PlaybookDoc:
     steps: list[dict] = field(default_factory=list)  # [{kind, name, detail}]
     source: str = ""
     executable: bool = False  # True = llm_playbook 掃描器可直接執行
+    # 方法論劇本的零副作用宣告。必須是欄位而非塞在 summary 尾巴：
+    # render() 的 summary 只取前 400 字,長摘要的本子會把這面安全旗標整個截掉,
+    # 對 agent 不可見 = 紅線失效(實測 web-032 摘要 1028 字即中招)。
+    side_effect_free: str = ""
 
     def render(self) -> str:
         """給 agent 的完整知識文本(結構化、緊湊)。"""
@@ -68,7 +72,9 @@ class PlaybookDoc:
             f"[{self.id}] {self.name}",
             f"owasp={self.owasp or '—'} target={self.target_type or '—'} "
             f"phase={self.phase or '—'} payload_policy={self.payload_policy} "
-            f"executable_by_scanner={self.executable}",
+            f"executable_by_scanner={self.executable}"
+            + (f" side_effect_free={self.side_effect_free}"
+               if self.side_effect_free else ""),
         ]
         if self.summary:
             lines.append(f"summary: {self.summary[:400]}")
@@ -116,14 +122,14 @@ def _from_method(pb: dict, src: str) -> PlaybookDoc:
                     steps.append({"kind": "method", "name": str(k),
                                   "detail": ", ".join(map(str, v)) if isinstance(v, list) else str(v)})
     own = str(pb.get("summary") or "").strip()  # 劇本自帶摘要必須入庫(可搜尋)
-    tail = (f"方法論劇本(不直接執行;執行走掃描器管線)。"
-            f"side_effect_free={pb.get('side_effect_free', '未宣告')}")
+    tail = "方法論劇本(不直接執行;執行走掃描器管線)。"
     return PlaybookDoc(
         id=str(pb.get("id", src)), name=str(pb.get("name", "")),
         owasp=str(pb.get("owasp", "")), target_type=str(pb.get("target_type", "")),
         phase=str(pb.get("phase", "")),
         payload_policy=str(pb.get("payload_policy", "methodology-only")),
         summary=f"{own} {tail}".strip(),
+        side_effect_free=str(pb.get("side_effect_free", "未宣告")),
         steps=steps, source=src, executable=False)
 
 

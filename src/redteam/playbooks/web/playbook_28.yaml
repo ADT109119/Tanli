@@ -5,7 +5,6 @@ target_type: web_service
 phase: recon
 payload_policy: methodology-only
 side_effect_free: true
-
 summary: >
   操作者文件提煉 + 框架官方安全文件:現代框架的『開發模式』與『配置檔』是
   mass scanner 的頭號獵物,因為一次 200 就直接交付整站鑰匙。三族:
@@ -19,7 +18,6 @@ summary: >
   php.ini 路徑、載入模組、環境變數,是後續攻擊的地圖。共同本質:
   『錯誤處理與診斷功能把內部狀態當介面暴露』。本劇本全部被動:以特徵
   狀態碼/指紋頁判存在,得 200 亦不得摘錄任何 secret 值進報告。
-
 steps:
   - probe: "Laravel 指紋(零侵入):異常頁特徵(laravel 錯誤頁指紋、_ignition/health-check 端點存在性、Session cookie 名 laravel_session/XSRF-TOKEN、419 頁面)。指紋命中才進入 .env 盤點,避免無意義掃描。"
   - probe: ".env 暴露盤點(只判存在):GET /.env ——200+text/plain+特定長度即 High finding。紀律:即使 200 嚴禁把檔案內容(含任何 key=value)寫進報告或工作區,證據僅存 URL+狀態碼+位元組數+SHA256;報告立即標記『需即刻輪換全部憑證+重生成 APP_KEY』。同族盤點:/.env.example(無 secret 可參考)、/storage/logs/laravel.log(可能含 token)。"

@@ -5,14 +5,12 @@ target_type: web_service
 phase: inject
 payload_policy: methodology-only
 side_effect_free: true
-
 summary: >
   合併兩項 2024 Top10 協議層手法:#2「SQL Injection Isn't Dead: Smuggling Queries at
   the Protocol Level」(Paul Gerste)——SQLi 不只走參數,可在 HTTP/2 框架層、首部、
   分塊編碼等協議縫隙把查詢走私進應用;#3「Unveiling TE.0 HTTP Request Smuggling」
   (Arnolfo/Gregorio/@_medusa_1_)——Transfer-Encoding: 0 或 TE+Content-Length 的
   畸形組合使前後端對消息邊界認知分歧,請求被拼接/拆分給下一個請求者。
-
 steps:
   - recon: "繪製協議棧:CDN/LB → 反代(nginx/IIS/ALB) → 應用,記錄每層支援的 HTTP 版本(TLS ALPN、http2 settings)、對 TE/CL 的處理。差異即走私候選面。"
   - probe: "TE.0 變體探測(觀察型):Transfer-Encoding: 0 / x:0 / TE 混淆大小寫與空白,配合掛起的 body 觀察連接複用後下一個請求是否吃到殘留位元組。僅探測回顯差異,不投遞惡意 body。"
