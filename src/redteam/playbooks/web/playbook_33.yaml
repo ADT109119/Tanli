@@ -22,5 +22,6 @@ summary: >
 steps:
   - probe: "Docker API 指紋(GET 只讀):GET /version(GET 只讀):GET /version 回 JSON(Architecture/ApiVersion)、GET /info 洩容器清單/鏡像存儲/宿主內核。200 即 Critical 存在性證據;嚴禁 POST /containers/create(建容器=真實入侵,一分鐘內可宿主接管)。"
   - probe: "K8s 面被動盤點:GET /version 於 6443(k8s API 指紋 JSON)、/healthz /readyz 狀態、kubelet 10250 GET /pods(匿名開啟時直接回 Pod 清單=Critical)。全部單發 GET 判存在;嚴禁 kubectl auth can-i 式的權限枚舉探測(對生產集群屬主動掃描,超出唯讀紅線)。"
-  - note: "報告敘事與修復:2375 暴露=Critical(等同宿主 root;修復=綁 127.0.0.1 或 unix socket、遠端管理走 TLS+mTLS 認證、雲端安全組封端口);k8s anonymous=Critical(--anonymous-auth=false、API server 僅內網、RBAC 最小化、Secret 加密靜態存儲、PSA 限制 privileged);kubelet auth-mode=Webhook+readonly port 10255 關閉。引用 Kaspersky 建議原文增加說服力:『refrain from publishing Docker APIs unless operational need; secure via TLS』。"
+  - note: "報告敘事與修復:2375 暴露=Critical(等同宿主 root;修復=綁 127.0.0.1 或 unix socket、遠端管理走 TLS+mTLS 認證、雲端安全組封端口);k8s anonymous=Critical(--anonymous-auth=false、API server 僅內網、RBAC 最小化、Secret 加密靜態存儲、PSA 限制 privileged);"
+  - note: "kubelet auth-mode=Webhook+readonly port 10255 關閉。引用 Kaspersky 建議原文增加說服力:『refrain from publishing Docker APIs unless operational need; secure via TLS』。"
   - reference: "來源:Kaspersky Securelist《Dero crypto miner spreading via exposed container environments》(默認 2375 掃描投放)、Aqua/Kubescape 十大 K8s 誤配(CIS benchmark 對照)、Trend Micro Docker API 濫用研究。OWASP WSTG 4.01 架構盤點;CIS Kubernetes Benchmark 5.1/5.2。"

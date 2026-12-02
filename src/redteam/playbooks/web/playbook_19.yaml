@@ -26,4 +26,6 @@ steps:
   - probe: "BOLA 判定(以不發真訊息的方式):對端點送收件人=自己帳號的請求(合法語意)觀察成功回應特徵;比對收件人欄位格式(ID 可預測性:遞增數字/短 uuid=可枚舉面存在)。嚴禁實際向非自有帳號投遞——那會產生真實用戶騷擾,違反唯讀 RoE。"
   - verify: "在獲授權的自有雙帳號環境(或用站方測試帳號)做最終確認:帳號 A 匿名(不帶任何憑證)呼叫發信端點、收件人填帳號 B → 帳號 B 收到訊息,即為完整 BOLA+未驗證雙重成立的 POC。記錄:請求封包、HTTP 回應、收到訊息截圖、時間戳,即 bug bounty 等級證據鏈。"
   - note: "速率面佐證(不轟炸):檢查回應頭有無 X-RateLimit 類標頭、重試同請求是否立即 429。若無任何限流跡象,在報告註記『無速率限制證據』即可,禁止實際轟炸驗證。"
-  - reference: "對應標準:OWASP API Security Top 10 2023 — API1:2023 Broken Object Level Authorization(收件人 ID 未授權)、API2:2023 Broken Authentication(端點無驗證)、API4:2023 Unrestricted Resource Consumption(無限流);CWE-285 Improper Authorization、CWE-639 Authorization Bypass Through User-Controlled Key、CWE-306 Missing Authentication for Critical Function、CWE-1188(Insecure Intra-Application Default)。修復方向:發信端點強制認證+綁定 session 用戶;收件人參數改由伺服器端從 session 推導或驗證關係(好友/訂單);認證碼綁定服務端 session 而非接受客戶端 ID;加速率限制(帳號+IP+收件人多維度)與每日配額;發信內容模板化禁止自由文字;監控異常發信量。"
+  - reference: "對應標準:OWASP API Security Top 10 2023 — API1:2023 Broken Object Level Authorization(收件人 ID 未授權)、API2:2023 Broken Authentication(端點無驗證)、API4:2023 Unrestricted Resource Consumption(無限流);CWE-285 Improper Authorization。"
+  - reference: "CWE-639 Authorization Bypass Through User-Controlled Key、CWE-306 Missing Authentication for Critical Function、CWE-1188(Insecure Intra-Application Default)。"
+  - reference: "修復方向:發信端點強制認證+綁定 session 使用者;收件人參數改由伺服器端從 session 推導或驗證關係(好友/訂單);認證碼綁定服務端 session 而非接受客戶端 ID;加速率限制(帳號+IP+收件人多維度)與每日配額;發信內容模板化禁止自由文字;監控異常發信量。"

@@ -24,5 +24,7 @@ summary: >
 steps:
   - probe: "Elasticsearch 指紋(HTTP,零副作用):GET / 回 JSON 含 version.number+tagline 即暴露;GET /_cat/indices?format=json 存在性判別(只記索引清單數量作證據,嚴禁 _search 拖取文件內容——文件即個資,取得即違法)。/_cluster/health 洩叢集命名與節點拓撲。"
   - probe: "非 HTTP 服務的合規路徑:Redis/Mongo/Memcached 以『自有資產外部盤點』(Shodan/Censys 自查帳號)核對暴露面,或內部埠掃描報告;不對目標站主動發起 RESP/BSON 連接。報告以『資產管理情報』引用,立 finding 措辭:『6379 曝露於公網且無 requirepass』。"
-  - note: "報告敘事與修復:未授權數據服務=Critical(等同整庫外洩+RCE 前置);ES 暴露=High~Critical(視索引內容)。修復要點:bind 127.0.0.1/內網、Redis requirepass+rename-command 關鍵指令+protected-mode、ES 啟用 x-pack security 或至少反向代理+認證、Mongo enableAuth+keyfile、memcached -U 0 關 UDP 或上游 ACL 封 11211、全面上網路層安全組(僅容許應用伺服器 IP)。"
-  - reference: "來源:Trend Micro《Exposed Redis Instances Abused for Remote Code Execution》(CONFIG/MODULE 鏈)、Cybernews via Malwarebytes 2026-06《24 billion stolen records》(8.3TB、36 源、含 live server 導出)、Shodan 暴露 Jenkins/ES 統計、MongoDB ransomware wiped campaign 公開報導。OWASP API Security Top10 2023 API1/A01。"
+  - note: "報告敘事與修復:未授權數據服務=Critical(等同整庫外洩+RCE 前置);ES 暴露=High~Critical(視索引內容)。"
+  - note: "修復要點:bind 127.0.0.1/內網、Redis requirepass+rename-command 關鍵指令+protected-mode、ES 啟用 x-pack security 或至少反向代理+認證、Mongo enableAuth+keyfile、memcached -U 0 關 UDP 或上游 ACL 封 11211、全面上網路層安全組(僅容許應用伺服器 IP)。"
+  - reference: "來源:Trend Micro《Exposed Redis Instances Abused for Remote Code Execution》(CONFIG/MODULE 鏈)、Cybernews via Malwarebytes 2026-06《24 billion stolen records》(8.3TB、36 源、含 live server 導出)、Shodan 暴露 Jenkins/ES 統計、MongoDB ransomware wiped campaign 公開報導。"
+  - reference: "OWASP API Security Top10 2023 API1/A01。"
