@@ -213,7 +213,10 @@ def test_unknown_tool_reported(tools):
     assert "unknown tool" in res.transcript[0]["note"]
 
 
-def test_nuclei_probe_requires_docker(tools):
+def test_nuclei_probe_requires_docker():
+    # read_only=False 隔離出「Docker 缺失」單一前置條件
+    http = RedTeamHTTP(guard=ScopeGuard(None), read_only=False)
+    tools = AgentTools(http, "http://127.0.0.1:9/", docker_bridge=None)
     brain = FakeBrain([
         {"thought": "試 CVE", "tool": "nuclei_cve_probe",
          "args": {"cve_id": "CVE-2025-55182"}},
@@ -223,6 +226,19 @@ def test_nuclei_probe_requires_docker(tools):
     t = res.transcript[0]
     assert t["ok"] is False  # docker=None → 如實回報不可用,不假裝成功
     assert "Docker" in t["note"]
+
+
+def test_nuclei_probe_blocked_by_readonly_fuse(tools):
+    # Neon review 3.2:nuclei 容器發包不經 RedTeamHTTP — read-only 下物理禁行
+    brain = FakeBrain([
+        {"thought": "試 CVE", "tool": "nuclei_cve_probe",
+         "args": {"cve_id": "CVE-2025-55182"}},
+        {"final": "done"},
+    ])
+    res = run_agent(tools, brain, goal="t", max_steps=5)
+    t = res.transcript[0]
+    assert t["ok"] is False
+    assert "read-only" in t["note"].lower()
 
 
 def test_nuclei_probe_rejects_bad_tag(tools):

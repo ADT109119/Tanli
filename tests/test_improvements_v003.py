@@ -95,7 +95,9 @@ def test_narration_no_tool_call_not_treated_as_final(tools):
     brain = FakeBrain([
         {"tool": "fingerprint", "args": {}},
         {"final": "分析:queryEvents 端點沒有 session 檢查,下一步要驗證..."},  # 旁白
-        {"tool": "http_request", "args": {"method": "GET", "path": "/x"}},          # 被提示後續跑
+        # Neon 5.1:先前誤寫 "path" 鍵 → http_request 實際是報錯步而非
+        # 正常工具呼叫,narration-reset 路徑根本沒被走到的風險由本行修正補齊
+        {"tool": "http_request", "args": {"method": "GET", "url": "http://127.0.0.1:9/x"}},  # 被提示後續跑
         {"final": "評估完成,全部線索閉合。"},                                        # 連續第二次?不,中間有工具→重置
         {"final": "最終總結。"},
     ])

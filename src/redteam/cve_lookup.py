@@ -95,6 +95,57 @@ class LookupResult:
         return not self.error
 
 
+class _NoCrossHostRedirect(urllib.request.HTTPRedirectHandler):
+    """跨主機/降協定重導向一律拒絕(Neon review 2.3)。
+
+    urllib 預設把 Authorization 標頭帶進重導向後的請求(redirect_request 只
+    剔除 content-length/content-type),所以只要 CVE 源回 302 指向攻擊者
+    主機,GITHUB_TOKEN/NVD_API_KEY 就跟著送出去。這裡直接掐死:
+      - 跨 host(含子網域仿冒)→ 拒絕
+      - https→http 降級 → 拒絕
+      - 只允許 http/https 協定(file://、gopher:// 一律拒絕)
+    """
+
+    MAX_REDIRECTIONS = 3
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: N802
+        old = urllib.parse.urlsplit(req.full_url)
+        new = urllib.parse.urlsplit(newurl)
+        if new.scheme not in ("http", "https"):
+            raise urllib.error.URLError(f"refused redirect to unsupported scheme: {new.scheme}")
+        if (old.hostname or "").lower() != (new.hostname or "").lower():
+            raise urllib.error.URLError(
+                f"refused cross-host redirect {(old.hostname)} -> {(new.hostname)} "
+                "(防止憑證外洩)")
+        if old.scheme == "https" and new.scheme != "https":
+            raise urllib.error.URLError("refused https->http downgrade redirect")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_OPENER = urllib.request.build_opener(_NoCrossHostRedirect())
+
+#: 回應體上限(CVE API 正當回應 < 2MB;無上限 read 讓異常/惡意源把記憶體吃光)
+MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+
+
+def _read_capped(resp) -> bytes:
+    """帶上限讀取,超限直接放棄(Neon review 2.3:無上限 read → OOM)。"""
+    data = resp.read(MAX_RESPONSE_BYTES + 1)
+    if len(data) > MAX_RESPONSE_BYTES:
+        raise urllib.error.URLError(
+            f"response exceeds {MAX_RESPONSE_BYTES} bytes cap (aborted)")
+    return data
+
+
+def _open(req, *, timeout: float):
+    """本模組唯一的外發出口 — 帶重導向守門與讀取上限。
+
+    收在一個函格是為了讓單測能單點打樁(直接 monkeypatch `urlopen` 會繞過
+    守門而測不到真實路徑)。回傳 context manager。
+    """
+    return _OPENER.open(req, timeout=timeout)
+
+
 def _get_json(url: str, *, headers: dict[str, str] | None = None, timeout: int = 25):
     # Accept 依 host 分流(實錄 2026-09-25 www.tph run):無腦對所有源發
     # vendor 型別 application/vnd.github+json,NVD 會回 406 Not Acceptable;
@@ -108,12 +159,18 @@ def _get_json(url: str, *, headers: dict[str, str] | None = None, timeout: int =
         "User-Agent": "tanli-cve-lookup",
     }
     base_headers.update(headers or {})
+    # 協定白名單(Neon 2.3):CVE 源只該是 https;file:// 等一律拒絕
+    if urllib.parse.urlsplit(url).scheme != "https":
+        raise ValueError(f"refused non-https CVE endpoint: {url[:80]}")
     req = urllib.request.Request(url, headers=base_headers)
     tok = os.environ.get("GITHUB_TOKEN", "")
     if is_github and tok:
         req.add_header("Authorization", f"Bearer {tok}")
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read().decode("utf-8", "replace"))
+    # (NVD_API_KEY 由 nvd_search 以 apiKey 標頭傳入 headers;urllib 預設會把
+    #  自訂標頭帶進重導向,跨主機外洩路徑由上方 _NoCrossHostRedirect 掐死)
+    # version_watch.query_ghsa 也 import 本模組的 _open/_read_capped,守門共用。
+    with _open(req, timeout=timeout) as r:
+        return json.loads(_read_capped(r).decode("utf-8", "replace"))
 
 
 
@@ -237,8 +294,9 @@ def osv_query(package: str, ecosystem: str, version: str | None = None) -> Looku
         "Content-Type": "application/json", "User-Agent": "tanli-cve-lookup"})
     res = LookupResult(query=f"osv {package}@{version or '*'} ({eco})")
     try:
-        with urllib.request.urlopen(req, timeout=25) as r:
-            data = json.loads(r.read().decode("utf-8", "replace"))
+        # OSV 同樣走守門出口(Neon 2.3:三源一律不可繞過重導向守門)
+        with _open(req, timeout=25) as r:
+            data = json.loads(_read_capped(r).decode("utf-8", "replace"))
     except Exception as e:  # noqa: BLE001
         res.error = f"OSV 查詢失敗({e.__class__.__name__}): {e}"
         return res
@@ -246,9 +304,20 @@ def osv_query(package: str, ecosystem: str, version: str | None = None) -> Looku
     for v in data.get("vulns", [])[:50]:
         aliases = v.get("aliases") or []
         cve = next((x for x in aliases if x.startswith("CVE-")), v.get("id", "?"))
-        severities = [s.get("severity", "") for s in v.get("severity", []) if isinstance(s, dict)]
-        sev = _sev_norm(severities[0] if severities else
-                        (v.get("database_specific") or {}).get("severity"))
+        # OSV 的 severity 條目形狀是 {"type": "CVSS_V3", "score": "CVSS:3.1/..."},
+        # 從沒有 "severity" 鍵(Neon 1.6:舊碼 s.get("severity","") 產出 [""],
+        # truthy 首項把 database_specific 蓋掉 → 幾乎全部公告變 unknown)。
+        sev = _sev_norm((v.get("database_specific") or {}).get("severity"))
+        if sev == "unknown":
+            from .cvss import _band as _cvss_band, score_from_vector as _cvss_score
+            for s in v.get("severity", []) or []:
+                sc = str(s.get("score") or "") if isinstance(s, dict) else ""
+                if sc.upper().startswith("CVSS:"):
+                    try:
+                        sev = _cvss_band(_cvss_score(sc))
+                        break
+                    except (ValueError, KeyError):
+                        pass
         rng = ""
         patched = None
         for aff in v.get("affected", []):
@@ -338,10 +407,22 @@ def lookup(*, cve_id: str | None = None, product: str | None = None,
       無生態系的伺服器軟體(nginx 等)改走 NVD keyword。
     """
     if cve_id:
-        g = ghsa_by_cve(cve_id)
-        n = nvd_search(cve_id=cve_id)
+        cid = cve_id.strip().upper()
+        # 非法 ID 先擋下(Neon 1.6):不然白白燒掉 NVD 匿名 5 req/30s 額度
+        if not re.match(r"^CVE-\d{4}-\d{4,7}$", cid):
+            r = LookupResult(query=f"cve_id={cve_id}")
+            r.error = f"不是合法 CVE ID 格式(應如 CVE-2024-12345): {cve_id!r}"
+            return r
+        g = ghsa_by_cve(cid)
+        n = nvd_search(cve_id=cid)
         merged = LookupResult(query=g.query)
-        merged.advisories = g.advisories + [a for a in (n.advisories if n.ok else [])]
+        # 同一 CVE 從 GHSA+NVD 雙源返回會重複列出(Neon 1.6 去重)
+        merged.advisories = list(g.advisories)
+        _seen = {x.cve for x in merged.advisories}
+        for x in (n.advisories if n.ok else []):
+            if x.cve not in _seen:
+                _seen.add(x.cve)
+                merged.advisories.append(x)
         merged.sources = g.sources + (n.sources if n.ok else [])
         errs = [e for e in (g.error, n.error) if e]
         merged.error = "; ".join(errs) if not merged.sources else ""
@@ -394,8 +475,15 @@ def _guess_ecosystem(product: str) -> str | None:
     if key in FRAMEWORK_PACKAGES:
         eco = FRAMEWORK_PACKAGES[key][0]
         return eco or None
+    # Neon 1.6:舊正規式把 @strapi/strapi(scoped npm)判成 composer、
+    # github.com/grafana/grafana(Go)判成 npm — 兩者全錯。
+    if product.startswith("@") and "/" in product:
+        return "npm"                      # npm scoped package
+    if ":" in product:
+        return "maven"                    # group:artifact
     if "/" in product:
-        return "composer" if not re.match(r"^[a-z0-9._-]+\.[a-z0-9._-]+/", product) else "npm"
+        # domain/... 形態是 Go module;vendor/pkg 形態是 composer
+        return "go" if re.match(r"^[a-z0-9._-]+\.[a-z]{2,}/", key) else "composer"
     return None
 
 

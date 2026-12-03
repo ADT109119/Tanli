@@ -51,8 +51,11 @@ class DockerSandbox:
     def run(self, cmd: list[str], *, workdir: str = "/tmp", timeout: int | None = None) -> SandboxResult:
         """Execute a single command synchronously in sandbox."""
         job_id = uuid.uuid4().hex[:12]
+        # 命名容器:逾時殺 CLI 後才能 `docker rm -f` 殺容器本體
+        # (Neon review 4.1:只殺 docker 客戶端會留孤兒容器繼續跑)
+        cname = f"tanli-sbx-{job_id}"
         docker_cmd = [
-            "docker", "run", "--rm",
+            "docker", "run", "--rm", "--name", cname,
             "--network", self.network or "host",
             "--memory", self.mem, "--cpus", str(self.cpu),
             "-v", f"{workdir}:/work", "-w", "/work",
@@ -65,6 +68,12 @@ class DockerSandbox:
             )
             result = SandboxResult(job_id, proc.returncode, proc.stdout, proc.stderr)
         except subprocess.TimeoutExpired:
+            # subprocess.run 已殺掉 docker CLI;容器仍活在 daemon 上 → 補殺
+            try:
+                subprocess.run(["docker", "rm", "-f", cname],
+                               capture_output=True, timeout=15)
+            except Exception:  # noqa: BLE001 - daemon 無回應時不淹死呼叫端
+                pass
             result = SandboxResult(job_id, None, "", f"timeout after {timeout or self.timeout}s", timed_out=True)
         self.jobs[job_id] = result
         return result
@@ -74,9 +83,10 @@ class DockerSandbox:
         job_id = uuid.uuid4().hex[:12]
         live = SandboxResult(job_id, None, "", "", status="running")
         self.jobs[job_id] = live
+        cname = f"tanli-sbx-{job_id}"
         try:
             proc = await asyncio.create_subprocess_exec(
-                "docker", "run", "--rm",
+                "docker", "run", "--rm", "--name", cname,
                 "--network", self.network or "host",
                 "--memory", self.mem, "--cpus", str(self.cpu),
                 self.IMAGE, *cmd,
@@ -89,6 +99,16 @@ class DockerSandbox:
                 live.exit_code = proc.returncode
             except asyncio.TimeoutError:
                 proc.kill()
+                # proc.kill() 只殺 docker CLI — 容器本體必須單獨終結,
+                # 否則它在 daemon 上無限期續跑(Neon review 4.1)
+                try:
+                    killer = await asyncio.create_subprocess_exec(
+                        "docker", "rm", "-f", cname,
+                        stdout=asyncio.subprocess.DEVNULL,
+                        stderr=asyncio.subprocess.DEVNULL)
+                    await asyncio.wait_for(killer.wait(), timeout=15)
+                except Exception:  # noqa: BLE001
+                    pass
                 live.timed_out = True
                 live.partial = True
                 live.status = "killed"

@@ -11,14 +11,54 @@ from __future__ import annotations
 
 import ipaddress
 import os
+import posixpath
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 import jwt
 
-LOCALHOST_ONLY = {"127.0.0.0/8", "::1/128", "localhost", "example.com"}
+# localhost-only 兜底僅允許 loopback。example.com 是真實公網網域,
+# 絕不可列入(Neon review 2.1:無憑證狀態下它曾允許對外發包)。
+LOCALHOST_ONLY = {"127.0.0.0/8", "::1/128", "localhost"}
+
+
+def _normalize_host(host: str) -> str:
+    """大小寫/尾點/IPv6 正規化:0:0:0:0:0:0:0:1 與 ::1 同一身,::ffff:127.0.0.1 還原 v4。"""
+    h = (host or "").strip().lower().rstrip(".")
+    if h.startswith("[") and h.endswith("]"):
+        h = h[1:-1]
+    try:
+        ip = ipaddress.ip_address(h)
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+            ip = ip.ipv4_mapped
+        return ip.compressed
+    except ValueError:
+        return h
+
+
+def _normalize_path(path: str) -> str:
+    """百分比解碼 + POSIX 正規化:消滅 /api/v1/../../admin 與 %2e%2e 穿越。
+    非法字元(反斜線/NUL)直接 raise 讓上層拒絕。"""
+    decoded = unquote(path or "/")
+    if "\\" in decoded or "\x00" in decoded:
+        raise ValueError("illegal path characters")
+    norm = posixpath.normpath(decoded)
+    if not norm.startswith("/"):
+        norm = "/" + norm
+    return norm
+
+
+def _path_allowed(req_path: str, allowed_prefix: str) -> bool:
+    """前綴比對以路徑段為界:/api 不再誤放 /api-admin(Neon review 2.1)。"""
+    p = _normalize_path(req_path)
+    ap = _normalize_path(allowed_prefix)
+    if ap == "/":
+        return True
+    ap_clean = ap.rstrip("/")
+    return p == ap_clean or p.startswith(ap_clean + "/")
 
 
 def _load_revoked_kids() -> set[str]:
@@ -38,32 +78,42 @@ class ScopeEntry:
     contact: str | None = None
 
     def _in_window(self) -> bool:
-        if not self.window or "/" not in self.window:
+        # fail-closed(Neon review 3.1):空 window = 不限制;非空但缺 "/" 或
+        # 缺明確時區(裸時間戳會吃本機時區,跨時區授權窗會偏移)一律拒絕。
+        if self.window is None or self.window == "":
             return True
+        if not isinstance(self.window, str) or "/" not in self.window:
+            return False
         start, end = self.window.split("/", 1)
         now = time.time()
-        # ISO-ish parsing; on failure FAIL CLOSED — a scope guard that cannot
-        # parse its authorization window must deny, not silently allow
-        # (the config author intended a bounded window).
         try:
             from datetime import datetime
 
-            s = datetime.fromisoformat(start.replace("Z", "+00:00")).timestamp()
-            e = datetime.fromisoformat(end.replace("Z", "+00:00")).timestamp()
-            return s <= now <= e
+            ds = datetime.fromisoformat(start.strip().replace("Z", "+00:00"))
+            de = datetime.fromisoformat(end.strip().replace("Z", "+00:00"))
+            if ds.tzinfo is None or de.tzinfo is None:
+                return False  # 強制明確時區
+            return ds.timestamp() <= now <= de.timestamp()
         except Exception:
             return False
 
     def allows(self, host: str, port: int, path: str, method: str) -> bool:
         if not self._in_window():
             return False
-        if self.cidr and self._host_in_cidr(host):
+        h = _normalize_host(host)
+        if not h:
+            return False  # 空 host(非法 URL)絕不放行
+        target_h = _normalize_host(self.host)
+        if self.cidr and self._host_in_cidr(h):
             pass
-        elif self.host != host:
+        elif not target_h or target_h != h:
             return False
         if self.ports and port not in self.ports:
             return False
-        if self.paths and not any(path.startswith(p) for p in self.paths):
+        try:
+            if self.paths and not any(_path_allowed(path, p) for p in self.paths):
+                return False
+        except ValueError:
             return False
         if self.methods and method.upper() not in [m.upper() for m in self.methods]:
             return False
@@ -71,7 +121,7 @@ class ScopeEntry:
 
     def _host_in_cidr(self, host: str) -> bool:
         try:
-            ip = ipaddress.ip_address(host)
+            ip = ipaddress.ip_address(_normalize_host(host))
             return ip in ipaddress.ip_network(self.cidr)
         except Exception:
             return False
@@ -122,11 +172,11 @@ class ScopeGuard:
         return any(t.allows(host, port, path, method) for t in self.statement.targets)
 
     def _localhost_only(self, host: str) -> bool:
-        if host in ("localhost", "example.com"):
+        h = _normalize_host(host)
+        if h == "localhost":
             return True
         try:
-            return ipaddress.ip_address(host) in ipaddress.ip_network("127.0.0.0/8") or \
-                ipaddress.ip_address(host) in ipaddress.ip_network("::1/128")
+            return ipaddress.ip_address(h).is_loopback
         except Exception:
             return False
 
@@ -167,7 +217,12 @@ def verify_credential(token: str, public_key_pem: str) -> tuple[ScopeStatement, 
     Returns (statement, kid) — kid comes from the verified payload so CRL
     checks are signature-backed (not just the unverified header).
     """
-    decoded = jwt.decode(token, public_key_pem, algorithms=["EdDSA"])
+    # 強制要求 exp/iat/iss(Neon review 2.1):PyJWT 預設允許缺 exp——
+    # 未帶到期宣告的已簽憑證會永久有效,違反 §5.1.1 憑證有限期鐵律。
+    decoded = jwt.decode(
+        token, public_key_pem, algorithms=["EdDSA"],
+        options={"require": ["exp", "iat", "iss"]},
+    )
     kid = decoded.get("kid") or credential_kid(token)
     statement = ScopeStatement(
         authorized_by=decoded["iss"],

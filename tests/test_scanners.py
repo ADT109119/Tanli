@@ -47,7 +47,9 @@ def test_nuclei_runner_overrides():
     job = bridge.nuclei_runner("http://127.0.0.1:8080", severity="critical",
                                exclude_protocols="")
     assert job.args[job.args.index("-severity") + 1] == "critical"
-    assert "-exclude-protocols" not in job.args
+    # Neon 5.1:斷言錯旗標名 — nuclei v3 實際發的是 -exclude-type
+    # (scanners.py:120);斷言 "-exclude-protocols" 是永真裝飾,沒鎖到東西
+    assert "-exclude-type" not in job.args
 
 
 def test_nuclei_template_dir_http_priority(tmp_path, monkeypatch):

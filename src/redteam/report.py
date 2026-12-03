@@ -59,12 +59,35 @@ def redact(data: str, mode: str = "auto") -> str:
     """
     if mode == "full":
         return data
+    # PEM 私鑰塊(整塊遮罩;私鑰進報告/落盤是最高等級事故)
+    data = re.sub(
+        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+        "[REDACTED PRIVATE KEY]", data)
     # API key / token: keep first4 last4;含連字號/底線變體(sk-proj-…, sk-ant-…)
-    data = re.sub(r"(sk-[A-Za-z0-9_-]{4})[A-Za-z0-9_-]+([A-Za-z0-9_-]{4})", r"\1****\2", data)
+    # 與 Stripe 底線式(sk_live_/rk_live_,Neon 2.2)
+    data = re.sub(r"((?:sk|rk)[-_][A-Za-z0-9_-]{4})[A-Za-z0-9_-]+([A-Za-z0-9_-]{4})", r"\1****\2", data)
+    # GitHub(ghp_/gho_/ghu_/ghs_/ghr_/github_pat_)、Google(AIza)、Slack(xox*)、
+    # GitLab(glpat-)、HF(hf_)等固定前綴金鑰(Neon 2.2:redact 先前全漏)
+    data = re.sub(r"\b(gh[pousr]_|github_pat_|AIza|xox[baprs]-|glpat-|hf_)[A-Za-z0-9_-]{12,}\b",
+                  r"\1****", data)
+    # AWS access(AKIA)與 STS 暫時金鑰(ASIA,Neon 2.2 補)
+    data = re.sub(r"\b((?:AKIA|ASIA)[0-9A-Z]{4})[0-9A-Z]{8,}\b", r"\1****", data)
     # JWT: keep only the header prefix + last4 of signature; mask payload & sig body
     data = re.sub(r"(eyJ[A-Za-z0-9_-]{4})[A-Za-z0-9_-]*\.([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]{4})[A-Za-z0-9_-]*", r"\1.****.\3", data)
-    # Bearer tokens / Authorization headers:完整 Base64 字元集,防 + 或 = 後段裸露
-    data = re.sub(r"(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}", r"\1****", data, flags=re.IGNORECASE)
+    # Bearer/Basic/Token Authorization headers:完整 Base64 字元集,防 + 或 =
+    # 後段裸露;Basic 內嵌 base64(user:pass)同樣一鍋端(Neon 2.2)
+    data = re.sub(r"((?:Bearer|Basic|Token)\s+)[A-Za-z0-9._~+/=-]{8,}", r"\1****",
+                  data, flags=re.IGNORECASE)
+    # URL 內嵌憑證 scheme://user:pass@host(Neon 2.2)
+    data = re.sub(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]+:)([^@\s/]+)(@)", r"\1****\3", data)
+    # .env / config 機密賦值行(PASSWORD=/SECRET_KEY=/API_KEY=…,Neon 2.2)。
+    # 已含 **** 的值跳過:前序 sk-/JWT 規則已做出 first4/last4 品質更好的遮罩,
+    # 這條不得把它蓋成整串 ****(回歸測試 test_attach_exfil_closes_loop 鎖住)。
+    data = re.sub(
+        r"(?i)\b((?:db_)?password|passwd|secret(?:_key)?|api[_-]?key|access[_-]?token"
+        r"|client[_-]?secret|aws_secret_access_key)(\s*[:=]\s*[\"']?)(?!\S*\*\*\*\*)"
+        r"([^\s\"',;]{4,})",
+        r"\1\2****", data)
     # Cookie / Set-Cookie 標頭:大小寫不敏感(HTTP/2 為小寫),逐對遮蔽所有 name=value,
     # 只保留 Path/Domain/SameSite/Max-Age/Expires 等非機密屬性
     data = re.sub(r"((?:Set-)?Cookie:\s*)([^\r\n]+)", _mask_cookie_pairs, data,
@@ -193,16 +216,50 @@ _GENERIC_REMEDIATION = (
     "與維運確認此項的風險接受度,於修復後以本工具重掃回歸確認閉合。"
 )
 
+#: 合法 OWASP code(Neon 1.4:`LLM\d{2}` 會讓 LLM00/LLM99 混過;`_` 屬 \w,
+#: 舊 \b 邊界對 owasp_a01_idor 這類底線寫法匹配失敗)。
+_OWASP_CODE_RE = re.compile(r"(?<![A-Z0-9])(A0[1-9]|A10|LLM0[1-9]|LLM10)(?![A-Z0-9])")
+
+
+def extract_owasp_code(owasp: str, category: str = "") -> str:
+    """從 owasp/category 自由文本抽正規 code;抽不到回傳空字串。
+
+    owasp 欄優先(作者明確標註),退而掃 category;兩者都掃不出的
+    fallback 由呼叫端決定(§5 計「未映射」、§6 退回通用建議)。
+    """
+    for text in (owasp or "", category or ""):
+        m = _OWASP_CODE_RE.search(text.upper())
+        if m:
+            return m.group(1)
+    return ""
+
+
+def _cat_has_token(cat: str, kw: str) -> bool:
+    """短縮寫(rce/idor/xss…)採非字母邊界匹配,長詞維持子字串。
+
+    Neon 1.4:`"rce" in "resource_exposure"` / `"source_code"` /
+    `"forced_browsing"` 全部誤命中,把組態洩漏套上命令注入建議與
+    CVSS 9.8 向量 —— 這是報告端的誤報放大源。
+    """
+    if len(kw) <= 4 and kw.isalpha():
+        return bool(re.search(rf"(?<![a-z]){re.escape(kw)}(?![a-z])", cat))
+    return kw in cat
+
 
 def _remediation_for(f) -> str:
     """挑選一項 finding 的修復建議:類別關鍵字 > OWASP/LLMxx > 通用。"""
     cat = (getattr(f, "category", "") or "").lower()
     for key, advice in REMEDIATION_BY_CATEGORY.items():
-        if key in cat:
+        if _cat_has_token(cat, key):
             return advice
     owasp = (getattr(f, "owasp", "") or "").upper()
     if owasp in REMEDIATION_BY_OWASP:
         return REMEDIATION_BY_OWASP[owasp]
+    # 自由文本 OWASP(如 "OWASP A01:2021 — Broken Access Control")先正規化
+    # 成 code 再查表,否則 §5 歸 A01、§6 卻退回通用建議(Neon 1.4 兩節打架)
+    code = extract_owasp_code(owasp, "")
+    if code in REMEDIATION_BY_OWASP:
+        return REMEDIATION_BY_OWASP[code]
     # LLMxx 前綴匹配(LLM01x 等變體)
     if owasp.startswith("LLM"):
         for key, advice in REMEDIATION_BY_OWASP.items():
@@ -278,11 +335,12 @@ class ReportGenerator:
         """
         counts: dict[str, int] = {}
         for f in self.findings:
-            # owasp 欄優先;agent 也常把 OWASP code 塞進自由文本 category,一併掃
-            raw = (f.owasp or "") + " " + (f.category or "")
-            m = re.search(r"\b(A0[1-9]|A10|LLM\d{2})\b", raw.upper())
-            key = m.group(1) if m else ((f.owasp or "").strip() or "未映射")
-            # map full owasp strings (e.g. "LLM01") -> short class
+            # owasp 欄優先,抽不到才退 category(extract_owasp_code 內建優先序)
+            key = extract_owasp_code(getattr(f, "owasp", ""),
+                                     getattr(f, "category", ""))
+            if not key:
+                # fallback 正規化成大寫,讓 "api1" 與 "API1" 不再分列兩筆
+                key = (getattr(f, "owasp", "") or "").strip().upper() or "未映射"
             counts[key] = counts.get(key, 0) + 1
         return counts
 

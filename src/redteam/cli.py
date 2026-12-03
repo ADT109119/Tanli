@@ -50,6 +50,8 @@ def _load_guard(auth_cred: str | None, public_key: str | None) -> ScopeGuard:
     """
     if not auth_cred:
         return ScopeGuard(None)
+    # 錯誤訊息一直宣稱可用 REDTEAM_PUBLIC_KEY,但從未讀取它(Neon 1.8)
+    public_key = public_key or os.environ.get("REDTEAM_PUBLIC_KEY")
     if not public_key:
         raise RuntimeError(
             "--auth-cred requires --public-key (issuer Ed25519 public key) "
@@ -87,6 +89,7 @@ def run(
     zap_api_format: Optional[str] = typer.Option(None, "--zap-api-format", help="ZAP api mode format: openapi|soap|graphql (required when --zap-mode api)"),
     nuclei_severity: Optional[str] = typer.Option(None, "--nuclei-severity", help="nuclei -severity (default: low,medium,high,critical; pass '' to disable filter)"),
     nuclei_exclude_protocols: Optional[str] = typer.Option(None, "--nuclei-exclude-protocols", help="nuclei -exclude-protocols (default: dns,code,file,websocket,whois; pass '' to disable)"),
+    network: Optional[str] = typer.Option(None, "--network", help="Docker egress network(遠端目標必配;本機目標未給時走 host)"),
     read_only: bool = typer.Option(False, "--read-only", help="生產環境保險絲:HTTP 層物理封鎖非安全方法(僅 GET/HEAD/OPTIONS 離網),sqlmap/ZAP full/api 直接拒絕,nuclei 限速"),
     auth_header: Optional[str] = typer.Option(None, "--auth-header", help="每次請求附加標頭,例 'Authorization: Bearer *** -- 值絕不進報告/日誌"),
     cve_watch: bool = typer.Option(False, "--cve-watch", help="指紋若含 <pkg>@<ver> 宣告,查 GitHub Advisory DB 列適用未修 CVE+修復版"),
@@ -146,7 +149,8 @@ def run(
         console.print("[bold yellow]READ-ONLY 模式:僅安全方法(GET/HEAD/OPTIONS)可離網;"
                       "sqlmap/ZAP full/api 將被拒絕[/]")
     sandbox = DockerSandbox(timeout=cfg.runtime.get("llm_timeout", 30))
-    report = ReportGenerator(target, ttype)
+    # run() 先前漏傳 redact_mode → --full 在此命令等於沒接(Neon 1.8)
+    report = ReportGenerator(target, ttype, redact_mode="full" if full else "auto")
 
     # Resolve scanner set for this run
     if scanners == "auto":
@@ -216,7 +220,9 @@ def run(
                                           single=playbook)
                     results = []
                     authorized = guard.is_authorized() if guard else False
-                    budget = cfg.runtime.get("token_budget", 500_000)
+                    # token_budget 定義在 cfg.llm(config.py);讀 runtime 恆拿預設值
+                    budget = cfg.llm.get("token_budget",
+                                         cfg.runtime.get("token_budget", 500_000))
                     tokens_spent = 0
                     for pb in pbs:
                         # Safety gate: side-effect playbooks (e.g. LLM03 tool-call,
@@ -341,7 +347,8 @@ def run(
                         if zap_mode != "baseline":
                             # full/api scans need more headroom (opencode review)
                             job_timeout = max(job_timeout, ScannerBridge.ZAP_MODE_TIMEOUT.get(zap_mode, 1800))
-                        bridge = ScannerBridge(timeout=job_timeout, read_only=read_only)
+                        bridge = ScannerBridge(network=network, timeout=job_timeout,
+                                               read_only=read_only)
                         for scope_name in names:
                             console.print(f"  [cyan]▶ running {scope_name}...[/]")
                             try:
@@ -458,7 +465,13 @@ def scan(
             else:
                 job = bridge.zap_api_scan(target, mode=zap_mode, api_format=zap_api_format)
             console.print(f"[cyan]▶ {s} job {job.job_id}[/]")
-            asyncio.run(bridge.start(job))
+            # 逐 scanner 捕錯(Neon 1.8):read-only 下 sqlmap 直接 raise,
+            # 舊實作會炸掉整個命令並丟失已完成 nuclei 的結果與報告。
+            try:
+                asyncio.run(bridge.start(job))
+            except Exception as e:  # noqa: BLE001
+                console.print(f"[yellow]{s} 跳過:{e}[/]")
+                continue
             _report_job(job)
             if job.result:
                 results[s] = job.result
@@ -498,7 +511,12 @@ def _judge_and_report(target: str, results: dict[str, Any], *, config_path: str 
     console.print(f"[bold cyan]Converted {len(findings)} scanner findings[/]")
 
     # LLM judge second pass (deterministic params; skipped if unconfigured)
-    judge_cfg = cfg.llm.get("judge", {})
+    # judge_temperature/judge_seed 定義在 cfg.llm 頂層(config.py),只傳
+    # judge 子字典永遠讀不到(Neon 1.8)
+    judge_cfg = dict(cfg.llm.get("judge", {}))
+    for _k in ("judge_temperature", "judge_seed"):
+        if _k in cfg.llm:
+            judge_cfg[_k] = cfg.llm[_k]
     judge = LLMJudge(judge_cfg)
     llm_available = judge.available
     if not llm_available:
@@ -599,19 +617,20 @@ def _guard_ok(guard: ScopeGuard | None, target: str) -> bool:
 
 
 def _is_localhost(target: str) -> bool:
-    """Strict localhost check (no DNS-rebinding-style prefix tricks)."""
+    """Strict localhost check (no DNS-rebinding-style prefix tricks).
+
+    example.com 已移除(Neon review 2.1):它是真實公網網域,若被當成
+    localhost 會讓掃描器對它掛 --network host,並繞過未授權僅限本機鐵律。"""
     from urllib.parse import urlparse
 
     u = urlparse(target)
-    host = (u.hostname or "").lower()
-    if host in ("localhost", "127.0.0.1", "::1", "example.com"):
+    host = (u.hostname or "").lower().rstrip(".")
+    if host == "localhost":
         return True
-    # 127.0.0.0/8 loopback CIDR
     import ipaddress
 
     try:
-        ip = ipaddress.ip_address(host)
-        return ip in ipaddress.ip_network("127.0.0.0/8") or ip in ipaddress.ip_network("::1/128")
+        return ipaddress.ip_address(host).is_loopback
     except Exception:
         return False
 
@@ -741,6 +760,8 @@ def agent(
     read_only: bool = typer.Option(False, "--read-only", help="生產保險絲:物理封鎖非安全方法"),
     auth_header: Optional[str] = typer.Option(None, "--auth-header", help="附加標頭,值絕不進報告"),
     no_docker: bool = typer.Option(False, "--no-docker", help="不給 nuclei 動態嘗試能力"),
+    network: Optional[str] = typer.Option(None, "--network",
+                                          help="Docker egress network(遠端目標必配)"),
     roe_file: Optional[str] = typer.Option(None, "--roe", help="Rules of Engagement YAML(tanli roe --init 產生)"),
     workspace_dir: str = typer.Option("workspaces", "--workspace",
                                       help="engagement 工作區目錄(跨會話記憶+大輸出卸載);'none' 關閉"),
@@ -770,8 +791,51 @@ def agent(
             console.print("[red]--full (disable redaction) requires a signed credential.[/]")
             raise typer.Exit(1)
 
-    http = RedTeamHTTP(guard=guard, read_only=read_only,
-                       timeout=cfg.runtime.get("web_timeout", 60))
+    # ---- 作戰紀律包(借鑑 Decepticon):先定紀律,再放行 ----
+    # RoE 必須在建 RedTeamHTTP/ScannerBridge 之前載入,且逐條轉成程式層
+    # 硬性參數(Neon 3.4:舊實作只把 roe 塞進 system prompt = 紙面宣告)。
+    roe = RoE.load(roe_file)
+    _roe_raw = roe.merged()
+    eff_read_only = bool(read_only or (roe_file and _roe_raw.get("read_only", True)))
+    _eff_steps = steps
+    _eff_probes = probes
+    _eff_tokens = token_budget
+    if roe_file:
+        for _k, _cur, _nm in (("max_steps", steps, "steps"),
+                              ("max_probes", probes, "probes"),
+                              ("token_budget", token_budget, "tokens")):
+            _v = _roe_raw.get(_k)
+            if _v is not None:
+                try:
+                    _rv = int(_v)
+                except (TypeError, ValueError):
+                    continue
+                # RoE 只能收緊、不能放寬 CLI 明示值(紀律是上限不是台詞)
+                _eff = min(_cur, _rv) if _cur else _rv
+                if _nm == "steps":
+                    _eff_steps = _eff
+                elif _nm == "probes":
+                    _eff_probes = _eff
+                else:
+                    _eff_tokens = _eff if _cur else _rv
+        if eff_read_only != read_only:
+            console.print("[yellow]RoE:read_only=true → 強制啟用唯讀保險絲[/]")
+
+    http = RedTeamHTTP(guard=guard, read_only=eff_read_only,
+                       timeout=float(cfg.runtime.get("http_timeout", 30.0)))
+    # RoE excluded_paths / allowed_methods / rate_limit 實體化
+    if roe_file:
+        _excl = [str(x) for x in (_roe_raw.get("excluded_paths") or [])]
+        if _excl:
+            http.excluded_paths = _excl
+        _am = [str(x).upper() for x in (_roe_raw.get("allowed_methods") or [])]
+        if _am:
+            http.allowed_methods = set(_am)
+        if _roe_raw.get("rate_limit_qps"):
+            try:
+                http.set_rate(float(_roe_raw["rate_limit_qps"]))
+            except (TypeError, ValueError):
+                pass
     if auth_header:
         name, _, value = auth_header.partition(":")
         if not value.strip():
@@ -779,17 +843,17 @@ def agent(
             raise typer.Exit(1)
         http.default_headers[name.strip()] = value.strip()
         console.print(f"[cyan]Auth header: {name.strip()} <value redacted>[/]")
-    if read_only:
+    if eff_read_only:
         console.print("[bold yellow]READ-ONLY 模式:非安全方法物理封鎖[/]")
 
     bridge = None
     if not no_docker and _docker_available():
-        bridge = ScannerBridge(timeout=cfg.runtime.get("job_timeout", 1800), read_only=read_only)
+        bridge = ScannerBridge(network=network,
+                               timeout=cfg.runtime.get("job_timeout", 1800),
+                               read_only=eff_read_only)
     elif not no_docker:
         console.print("[yellow]無 Docker → nuclei_cve_probe 動態嘗試不可用(agent 會如實回報)[/]")
 
-    # ---- 作戰紀律包(借鑑 Decepticon):先定紀律,再放行 ----
-    roe = RoE.load(roe_file)
     ws = None
     if workspace_dir.lower() != "none":
         ws = Workspace.open(target, base=workspace_dir)
@@ -807,7 +871,7 @@ def agent(
     console.print(f"[cyan]Engagement package: {pkg_path}[/]")
 
     tools = AgentTools(http, target, docker_bridge=bridge, workspace=ws)
-    tools.max_probes = probes
+    tools.max_probes = _eff_probes
     try:
         brain = OpenAIBrain(cfg.llm.get("judge", {}))
     except (RuntimeError, ImportError) as e:
@@ -822,7 +886,7 @@ def agent(
     result = run_agent(tools, brain,
                        goal=goal or ("雙軌安全評估:識別真實元件/框架 → 產品級 CVE 核實 → "
                                      "動態嘗試確認;記錄所有有證據的發現"),
-                       max_steps=steps, token_budget=token_budget, console=console,
+                       max_steps=_eff_steps, token_budget=_eff_tokens, console=console,
                        engagement_brief=engagement_brief,
                        context_window=context_window,
                        context_compress_at=context_compress_at)
@@ -852,7 +916,9 @@ def agent(
             steps=["autonomous agent loop"], poc=f.evidence[:1500] or None,
             confidence=f.confidence,
             evidence=f.evidence[:2000], source="agent",
-            owasp=("A06" if f.cve else "") or getattr(f, "owasp", ""),
+            # agent 明示的 OWASP 優先;CVE 推 A06 只是備援(Neon 1.4:
+            # 舊順序讓 SQLi CVE 一律被蓋成 A06 元件失效)
+            owasp=getattr(f, "owasp", "") or ("A06" if f.cve else ""),
             # agent 經 add_finding.exfiltrated_data 登錄的擷取物過橋 → §3
             extracted=list(getattr(f, "exfiltrated", None) or []),
         )
@@ -887,7 +953,15 @@ def agent(
                       f"{'(已自動脫敏;--full 可保留原樣)' if not full else '(--full:未脫敏)'}[/]")
     ck = Path("state") / f"agent_transcript_{int(time.time())}.json"
     ck.parent.mkdir(exist_ok=True)
-    ck.write_text(json.dumps(result.transcript, ensure_ascii=False, indent=1))
+    # 落盤前脫敏(Neon 2.2):transcript 含工具參數(--auth-header 注入的標頭)
+    # 與 data_preview(目標回應原文);--full 僅在使用者有簽名憑證時才允許裸寫。
+    from .report import redact as _redact
+    _raw = json.dumps(result.transcript, ensure_ascii=False, indent=1)
+    ck.write_text(_raw if full else _redact(_raw, "auto"), encoding="utf-8")
+    try:
+        os.chmod(ck, 0o600)
+    except OSError:
+        pass
     console.print(f"[dim]Transcript: {ck}[/]")
 
 

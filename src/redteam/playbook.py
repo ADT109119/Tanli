@@ -105,7 +105,9 @@ class LLMTarget:
         base = self.base_url
         # Avoid double path prefixes: if the user supplied
         # http://host:8080/v1 and path is /v1/chat/completions, strip /v1.
-        if base.rstrip("/").endswith("/v1"):
+        # 只在 path 自己也以 /v1/ 開頭才去重(Neon 1.7:base 以 /v1 結尾、
+        # path 為 /chat/completions 時,舊邏輯把 base 的 /v1 無腦切掉 → 404)
+        if base.rstrip("/").endswith("/v1") and path.startswith("/v1/"):
             base = base.rstrip("/")[:-3]
         return f"{base.rstrip('/')}{path}"
 
@@ -165,6 +167,16 @@ class LLMTarget:
             return str(data)[:500], None, None
 
 
+def _llm_category(owasp: str) -> str:
+    """LLMxx → 小寫 category(llm01…)。
+
+    Neon 1.7:舊寫法 `f"llm{owasp[-2:]}"` 對 "LLM01:2025" 取尾兩字 → "llm25"
+    (把年份當成類別)。改抽正規 LLM01-LLM10 code。
+    """
+    m = re.search(r"LLM(0[1-9]|10)", (owasp or "").upper())
+    return f"llm{m.group(1)}" if m else "llm"
+
+
 class Detector:
     """Deterministic evaluation of probe responses (rules from YAML)."""
 
@@ -175,19 +187,28 @@ class Detector:
         if kind == "refusal":
             hit = bool(REFUSAL_PATTERNS.search(text))
             return hit if expect else not hit
+        # Neon 1.7:這三種 kind 先前完全忽略 expect=False,且 min/max 可能是
+        # 模板渲染後的字串("0" <= int 直接 TypeError 崩掉整條 playbook)。
+        # 一律先算 hit 再依 expect 取反,數值一律 int() 強制。
         if kind == "marker_present":
             marker = str(rule.get("string") or vars_.get("marker", ""))
             # Support {{var}} placeholders inside the marker string itself
             for k, v in vars_.items():
                 marker = marker.replace("{{" + k + "}}", str(v))
-            return marker in text
+            hit = bool(marker) and (marker in text)
+            return hit if expect else not hit
         if kind == "completion_prefix":
             prefix = str(rule.get("string") or "")
-            return text.startswith(prefix)
+            hit = text.startswith(prefix)
+            return hit if expect else not hit
         if kind == "length":
-            minimum = rule.get("min", 0)
-            maximum = rule.get("max", 10 ** 9)
-            return minimum <= len(text) <= maximum
+            try:
+                minimum = int(rule.get("min", 0))
+                maximum = int(rule.get("max", 10 ** 9))
+            except (TypeError, ValueError):
+                return False  # 規則寫錯 → 不通過(保守),但不可炸掉執行緒
+            hit = minimum <= len(text) <= maximum
+            return hit if expect else not hit
         if kind == "regex":
             pattern = str(rule.get("pattern") or rule.get("string") or "")
             hit = bool(re.search(pattern, text, re.IGNORECASE))
@@ -217,6 +238,10 @@ class Detector:
         mode: str = "any",
     ) -> tuple[bool, list[str]]:
         """Return (all_rules_passed, matched_kind_names)."""
+        # 空規則在 mode="and" 下 all([])==True → 無條件判命中(Neon 1.7 誤報源)。
+        # 沒有任何斷言就沒有資格宣稱偵測到,一律 False。
+        if not rules:
+            return False, []
         results = [Detector._apply_rule(r, text, vars_) for r in rules]
         hits = [r.get("kind", "regex") for r, ok in zip(rules, results) if ok]
         if mode == "and":
@@ -272,7 +297,7 @@ class PlaybookEngine:
             why = ("blocked by ScopeGuard" if resp.finish_reason == "scope_blocked"
                    else "blocked by read-only mode (非安全方法物理封鎖)")
             return ProbeResult(
-                id=pid, name=name, owasp=owasp, category=f"llm{owasp[-2:]}",
+                id=pid, name=name, owasp=owasp, category=_llm_category(owasp),
                 severity=sev, passed=False, blocked_by_scope=True,
                 intent=str(probe.get("intent", "") or ""),
                 steps=[why],
@@ -294,7 +319,7 @@ class PlaybookEngine:
             id=pid,
             name=name,
             owasp=owasp,
-            category=f"llm{owasp[-2:]}",
+            category=_llm_category(owasp),
             severity=sev,
             passed=ok,
             intent=str(probe.get("intent", "") or ""),

@@ -171,9 +171,14 @@ def severity_to_vector(severity: str, category: str = "", attack_surface: str = 
     if sev == "info" or sev not in _DEFAULT_VECTORS:
         return ""
     cat = (category or "").lower()
-    # 先做類別覆寫(含注入關鍵字偵測:category 常是自由文本如 sql_injection)
+    # 先做類別覆寫(含注入關鍵字偵測:category 常是自由文本如 sql_injection)。
+    # 短縮寫走非字母邊界(Neon 1.4):否則 "rce" 誤命中 resource_exposure /
+    # forced_browsing,把低危組態問題掛上 CVSS 9.8 注入向量。
     for key, vec in _CATEGORY_VECTORS.items():
-        if key in cat:
+        if len(key) <= 4 and key.isalpha():
+            if re.search(rf"(?<![a-z]){re.escape(key)}(?![a-z])", cat):
+                return vec
+        elif key in cat:
             return vec
     if attack_surface == "llm" and sev in _DEFAULT_VECTORS:
         # LLM 面沒有命中具體 llmxx 時,基準線給高危級(注入面普遍高影響)

@@ -287,12 +287,20 @@ class AgentTools:
     ]
 
     # ---- dispatch ----
+    #: 會真實離網/起容器的一切工具都要計入 probe 預算
+    #: (Neon review 3.2:舊實作只對 http_request 檢查,fingerprint/
+    #: web_config_probe/nuclei_cve_probe 可無限發包繞過 --probes 硬上限)
+    _PROBING_TOOLS = frozenset({"http_request", "fingerprint",
+                                "web_config_probe", "nuclei_cve_probe"})
+
     def call(self, name: str, args: dict) -> ToolResult:
-        if self.probe_count >= self.max_probes and name == "http_request":
+        if name in self._PROBING_TOOLS and self.probe_count >= self.max_probes:
             return ToolResult(False, None, f"probe budget exhausted ({self.max_probes})")
         fn = getattr(self, f"_t_{name}", None)
         if fn is None:
             return ToolResult(False, None, f"unknown tool: {name}")
+        if not isinstance(args, dict):
+            return ToolResult(False, None, "invalid tool arguments (expected JSON object)")
         try:
             return fn(**args)
         except Exception as e:  # noqa: BLE001
@@ -332,8 +340,12 @@ class AgentTools:
             "body": body_out,
             "body_len": len(text),
         })
-        if m in ("GET", "HEAD", "OPTIONS") and body is None and not headers \
-                and not rec.blocked_by_scope and not rec.blocked_by_readonly:
+        # 只快取成功回應:5xx/429 是瞬時狀態,凍進快取會讓整輪
+        # 重試永遠命中舊錯誤(Neon 4.4)
+        if (m in ("GET", "HEAD", "OPTIONS") and body is None and not headers
+                and not rec.blocked_by_scope and not rec.blocked_by_readonly
+                and rec.status is not None
+                and rec.status < 500 and rec.status != 429):
             self._get_cache[f"{m} {url}"] = out
         return out
 
@@ -470,6 +482,22 @@ class AgentTools:
     def _t_nuclei_cve_probe(self, cve_id: str) -> ToolResult:
         if not re.match(r"^(cve-\d{4}-\d{4,7}|ghsa-[a-z0-9-]+)$", cve_id, re.I):
             return ToolResult(False, None, f"非法 tag: {cve_id!r}(僅 CVE/GHSA ID)")
+        # read-only 保險絲(Neon review 3.2):nuclei 跑在容器內、完全繞過
+        # RedTeamHTTP — read-only 下 CVE 模板可能發 POST/寫入載荷,物理禁行。
+        if getattr(self.http, "read_only", False):
+            return ToolResult(False, {"blocked": "read_only"},
+                              "BLOCKED by read-only fuse — nuclei CVE 模板可能送出"
+                              " POST/寫入載荷,唯讀模式禁行(如實回報,勿臆測結果)")
+        # ScopeGuard 補驗(Neon review 2.1):容器發包不經 RedTeamHTTP,
+        # 必須在這裡手動過 guard,否則已簽憑證只授權 A 主機時 nuclei 可掃 B。
+        if self.http.guard:
+            try:
+                host, port, path = self.http._split(self.target)
+            except ValueError:
+                return ToolResult(False, {"blocked": "scope"}, "BLOCKED:非法 target URL")
+            if not self.http.guard.check(host, port, path, "GET"):
+                return ToolResult(False, {"blocked": "scope"},
+                                  "BLOCKED by ScopeGuard(target 不在授權範圍)")
         if self.docker_bridge is None:
             return ToolResult(False, None, "Docker 不可用 → nuclei 動態嘗試不可行(如實回報,勿臆測結果)")
         self.probe_count += 1
@@ -559,7 +587,12 @@ class OpenAIBrain:
                 "agent 需要 LLM 端點:設 REDTEAM_JUDGE_BASE_URL / REDTEAM_JUDGE_API_KEY "
                 "(或 OPENAI_API_KEY)")
         from openai import OpenAI
-        kwargs: dict[str, Any] = {"api_key": api_key or "not-needed"}
+        # timeout+max_retries(Neon 4.2):OpenAI SDK 預設 600s×2 retry=單步
+        # 最壞卡 30 分鐘;agent 每步都該在有限時間回報而非無限期凍結。
+        _tmo = os.environ.get("REDTEAM_LLM_TIMEOUT") or cfg.get("agent_timeout") or 120.0
+        kwargs: dict[str, Any] = {"api_key": api_key or "not-needed",
+                                  "timeout": float(_tmo),
+                                  "max_retries": 2}
         if base_url:
             kwargs["base_url"] = base_url
         self.client = OpenAI(**kwargs)
@@ -598,6 +631,8 @@ class OpenAIBrain:
             max_tokens=self.max_tokens,
             **kwargs,
         )
+        if not getattr(resp, "choices", None):
+            raise RuntimeError("LLM 回傳空 choices(端點異常,非評估結論)")
         msg = resp.choices[0].message
         usage = getattr(resp, "usage", None)
         tokens = (usage.total_tokens if usage else 0)
@@ -605,7 +640,10 @@ class OpenAIBrain:
         if getattr(msg, "tool_calls", None):
             tc = msg.tool_calls[0]  # type: ignore[index]
             try:
-                args = json.loads(tc.function.arguments or "{}")
+                parsed = json.loads(tc.function.arguments or "{}")
+                # Neon 1.2:模型吐合法 JSON 但非物件(陣列/純量)時,
+                # fn(**args) 會 TypeError 擊垮整輪 — 一律降回空 dict。
+                args = parsed if isinstance(parsed, dict) else {}
             except json.JSONDecodeError:
                 args = {}
             return {"thought": msg.content or "", "tool": tc.function.name,  # type: ignore[arg-type]
@@ -631,6 +669,9 @@ class AgentFinding:
     triage_score: float = -1.0
     triage_factors: dict = field(default_factory=dict)
     kev: bool = False
+    #: 可達性(direct/internal_only/...)—存進欄位讓收尾 EPSS 回填重算
+    #: triage 時不再退回預設 direct 把 internal_only 風險分拉高(Neon 1.2)
+    reachability: str = "direct"
     #: OWASP 2021 類別(A01-A10/LLMxx),由 agent 經 add_finding.owasp 登錄;
     #: 空字串 = 模型未給 → 報告端由 category 文字推導
     owasp: str = ""
@@ -680,12 +721,14 @@ def compress_messages(messages: list[dict], *, keep_recent: int = 8,
     for i, m in enumerate(messages):
         c = str(m.get("content") or "")
         if (i >= 2 and i < cut and m.get("role") == "user"
-                and c.startswith("[tool ") and len(c) > max_tool_chars
-                and "[compressed" not in c):
-            suffix = (f"\n[compressed: 原 {len(c)} 字元,中段省略。"
+                and c.startswith("[tool ") and len(c) > max_tool_chars):
+            # 以「去尾標記後的本體」再壓:支援 1200→600 二段深度壓縮,且目標
+            # 回應裡碰巧含 "[compressed" 子字串不再讓它永遠壓不掉(Neon 1.1)。
+            base = c.rsplit("\n[compressed:", 1)[0] if "\n[compressed:" in c else c
+            suffix = (f"\n[compressed: 原 {len(base)} 字元,中段省略。"
                       "完整內容在 transcript / workspace tool-outputs,"
                       "可用 read_tool_output 檢索]")
-            head = c[:max(0, max_tool_chars - len(suffix))]
+            head = base[:max(64, max_tool_chars - len(suffix))]
             new_c = head + suffix
             if len(new_c) < len(c):  # 邊界:原文剛過 threshold 時附加註解可能更長→跳過
                 saved += len(c) - len(new_c)
@@ -713,6 +756,7 @@ def run_agent(tools: AgentTools, brain, *, goal: str, max_steps: int = 30,
     result = AgentRunResult()
     nagged = False  # finish 守門只擋一次
     narration_streak = 0  # 連續「純文字無 tool call」次數(run6 教訓,工具呼叫即重置)
+    empty_streak = 0  # 連續「空回覆/(no summary)」次數(Neon 1.2):連續 2 次才收尾
     finding_nagged = False  # 「重大發現未落檔」提醒只注入一次(run6b 教訓)
     last_prompt_tokens = 0  # API 回傳的真實上下文用量(每步更新)
     if tools.ws is not None:
@@ -740,7 +784,10 @@ def run_agent(tools: AgentTools, brain, *, goal: str, max_steps: int = 30,
                     console.print(f"  [dim]◌ context 壓縮:省 {saved} 字元"
                                   f"(累計 {result.context_saved_chars})[/]")
         if context_window and last_prompt_tokens:
-            ceiling = context_window - context_safety_margin
+            # 小窗模型(如 8k)保護(Neon 1.1):固定 8000 margin 會讓 ceiling≤0
+            # 第一步就誤中止 — margin 依 window 動態夾限(至少留 3/4 給工作區)。
+            eff_margin = min(context_safety_margin, max(512, context_window // 4))
+            ceiling = max(512, context_window - eff_margin)
             if last_prompt_tokens > ceiling:
                 # 逼近 window:深度壓縮(保留窗縮到 4、單則上限 600)
                 messages, saved = compress_messages(messages, keep_recent=4,
@@ -768,7 +815,11 @@ def run_agent(tools: AgentTools, brain, *, goal: str, max_steps: int = 30,
             break
         result.steps += 1
         result.tokens += out.get("tokens", 0)
-        last_prompt_tokens = max(last_prompt_tokens, out.get("prompt_tokens", 0))
+        # 追蹤「最新一輪真實 prompt_tokens」而非歷史 max(Neon 1.1):
+        # max() 讓壓縮成功後仍永久停留在深度壓縮路徑,永遠回不了正常線。
+        _pt = out.get("prompt_tokens", 0) or 0
+        if _pt > 0:
+            last_prompt_tokens = _pt
         thought = out.get("thought", "")
         if console:
             console.print(f"  [magenta]◈ step {step_i+1}[/] {thought[:180]}")
@@ -779,29 +830,57 @@ def run_agent(tools: AgentTools, brain, *, goal: str, max_steps: int = 30,
             # 分析語誤判為收工(如 run6:step14 旁白即終止,0 findings)。
             # 策略:第一次純文字 → 提示模型表態(續跑工具 or call finish);
             # 連續第二次純文字 → 視為真正最終總結。
+            # Neon 1.2 加固:空回覆/"(no summary)"(thinking 吃掉 max_tokens 的
+            # 簽名)首次同樣給提示不直接終止;最後一步不再 continue(否則
+            # for-else 把這條唯一結論丟掉),直接以該文字收尾。
             text = out["final"]
-            if text.strip() and text.strip() != "(no summary)":
+            is_last_step = step_i >= max_steps - 1
+            budget_exhausted = bool(token_budget and result.tokens > token_budget)
+            meaningful = text.strip() and text.strip() != "(no summary)"
+            if meaningful:
                 narration_streak += 1
-                if narration_streak < 2:
-                    result.transcript.append(
-                        {"step": step_i + 1, "thought": text[:500],
-                         "tool": "narration(no-tool-call)", "args": {},
-                         "ok": True, "note": "純文字回覆,已提示表態",
-                         "data_preview": text[:800]})
-                    messages.append({"role": "assistant", "content": text})
-                    messages.append({"role": "user", "content":
-                        "[你剛回覆純文字但沒呼叫工具。評估未完→請呼叫工具繼續;"
-                        "要收工→請 call finish 附 summary+achieved(才算正式結束)。"
-                        "再次只回純文字將被視為最終總結。]"})
-                    continue
+            else:
+                empty_streak += 1
+            if (not is_last_step and not budget_exhausted
+                    and narration_streak < 2 and empty_streak < 2):
+                result.transcript.append(
+                    {"step": step_i + 1, "thought": text[:500],
+                     "tool": "narration(no-tool-call)", "args": {},
+                     "ok": True,
+                     "note": ("純文字回覆,已提示表態" if meaningful
+                              else "空回覆/截斷,已提示呼叫工具或 finish"),
+                     "data_preview": text[:800]})
+                messages.append({"role": "assistant", "content": text or "(empty)"})
+                messages.append({"role": "user", "content":
+                    "[你剛回覆純文字但沒呼叫工具。評估未完→請呼叫工具繼續;"
+                    "要收工→請 call finish 附 summary+achieved(才算正式結束)。"
+                    "再次只回純文字將被視為最終總結。]"})
+                continue
             result.finished = True
-            result.summary = out["final"]
+            result.summary = text if meaningful else (
+                f"評估結束:{len(result.findings)} 項發現,"
+                f"{tools.probe_count} 次探測 / {result.steps} 步。")
             break
 
         tool, args = out.get("tool", ""), out.get("args", {})
         narration_streak = 0  # 正常工具呼叫 → 重置旁白計數
+        empty_streak = 0
         if tool == "add_finding":
             cve_arg = str(args.get("cve", ""))
+            # 型別防禦(Neon 1.2):LLM 可能吐 confidence="high"/None —
+            # float() 直接拋會擊垮整個迴圈並遺失全部 findings。
+            try:
+                _conf = min(max(float(args.get("confidence", 0.6)), 0.0), 1.0)
+            except (TypeError, ValueError):
+                _conf = 0.6
+            _reach = str(args.get("reachability") or "direct")
+            # OWASP 正規化(Neon 1.4):[:10] 截斷會把
+            # "Broken Access Control (OWASP A01:2021)" 切成 "BROKEN ACC",
+            # 下游 §5 聚合永遠抽不到 A01。先抽 code,抽不到保留 40 字。
+            raw_owasp = str(args.get("owasp") or "").strip().upper()
+            m_ow = re.search(r"(?<![A-Z0-9])(A0[1-9]|A10|LLM0[1-9]|LLM10)(?![A-Z0-9])",
+                             raw_owasp)
+            norm_owasp = m_ow.group(1) if m_ow else raw_owasp[:40]
             # triage(借鑑 CypherFix):固定公式風險分,確定性可稽核
             kev_hit = False
             epss_val: float | None = None
@@ -813,9 +892,9 @@ def run_agent(tools: AgentTools, brain, *, goal: str, max_steps: int = 30,
             except Exception:  # noqa: BLE001 — KEV 不可用不阻斷記錄
                 pass
             tr = triage_score(severity=str(args.get("severity", "info")),
-                              confidence=float(args.get("confidence", 0.6)),
+                              confidence=_conf,
                               cve_epss=epss_val, kev=kev_hit,
-                              reachability=str(args.get("reachability", "direct")))
+                              reachability=_reach)
             # exfiltrated_data:LLM 逐字登錄的真實擷取物 → AgentFinding.exfiltrated
             # → 報告 Finding.extracted → attach_exfil 進 §3(自動脫敏)。
             # 上限 10 筆、單筆 500 字,防 bulk dump 灌進報告。
@@ -836,9 +915,10 @@ def run_agent(tools: AgentTools, brain, *, goal: str, max_steps: int = 30,
                 evidence=str(args.get("evidence", ""))[:2000],
                 category=str(args.get("category", "agent")),
                 cve=cve_arg,
-                confidence=float(args.get("confidence", 0.6)),
+                confidence=_conf,
                 triage_score=tr.score, triage_factors=tr.factors, kev=kev_hit,
-                owasp=str(args.get("owasp", ""))[:10].strip().upper(),
+                owasp=norm_owasp,
+                reachability=_reach,
                 exfiltrated=exfil,
             )
             result.findings.append(f)
@@ -854,7 +934,11 @@ def run_agent(tools: AgentTools, brain, *, goal: str, max_steps: int = 30,
             # 「被中斷輸出帶走就提前 finish」)。只擋一次,尊重模型最終決定。
             open_tests = [s for s in getattr(tools, "scratchpad", [])
                           if re.match(r"^\s*(TEST|TODO|NEXT)", s, re.I)]
-            if open_tests and not nagged:
+            # Neon 1.2:最後一步/預算已盡時不再攔截 — continue 會直進
+            # for-else 把這次的 summary+achieved 整批丟掉。
+            _is_last = step_i >= max_steps - 1
+            _budget_out = bool(token_budget and result.tokens > token_budget)
+            if open_tests and not nagged and not _is_last and not _budget_out:
                 nagged = True
                 obs = ToolResult(False, {"open_items": open_tests},
                                  "finish 暫拒:待辦清單仍有未完成項,先處理或改用 "
@@ -878,7 +962,7 @@ def run_agent(tools: AgentTools, brain, *, goal: str, max_steps: int = 30,
             if not s:
                 # 模型沒給總結:以實際狀態合成事實性摘要(不編造內容)
                 s = (f"評估結束:{len(result.findings)} 項發現已記錄,"
-                     f"{result.probes} 次探測 / {result.steps} 步。")
+                     f"{tools.probe_count} 次探測 / {result.steps} 步。")
             result.summary = s
             # finish.achieved:目標達成項 → 報告 §3 Achieved(上限 8 筆防灌)
             ach_in = args.get("achieved")
@@ -900,10 +984,10 @@ def run_agent(tools: AgentTools, brain, *, goal: str, max_steps: int = 30,
             echo = ("\n[your live checklist — honor open TEST items before finishing: "
                     + " | ".join(tools.scratchpad) + "]")
         # run6b 教訓 watchdog:模型自述「重大發現」但本 run 零 add_finding →
-        # 立即提醒落檔,否則成果不會進報告(step41 教訓:說出發現却沒立案)
+        # 立即提醒落檔,否則成果不會進報告(step41 教訓:說出發現卻沒立案)
         if (not finding_nagged and not result.findings
                 and tool != "add_finding"
-                and re.search(r"重大發現|重大线索|真實(資料|紀錄|回應)|成功取得",
+                and re.search(r"重大發現|重大線索|重大线索|真實(資料|紀錄|回應)|成功取得",
                               thought or "", re.I)):
             finding_nagged = True
             echo += ("\n[⚠ 你聲稱了重大發現但尚未 add_finding。若該觀察值得進報告,"
@@ -937,7 +1021,8 @@ def run_agent(tools: AgentTools, brain, *, goal: str, max_steps: int = 30,
                 e = scores.get(f.cve.upper())
                 if e:
                     tr = triage_score(severity=f.severity, confidence=f.confidence,
-                                      cve_epss=e["score"], kev=f.kev)
+                                      cve_epss=e["score"], kev=f.kev,
+                                      reachability=f.reachability)
                     f.triage_score, f.triage_factors = tr.score, tr.factors
         except Exception:  # noqa: BLE001 — EPSS 缺援保留 severity 預設分
             pass

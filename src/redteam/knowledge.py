@@ -135,21 +135,36 @@ def _from_method(pb: dict, src: str) -> PlaybookDoc:
         steps=steps, source=src, executable=False)
 
 
-def load_library(dirs: tuple[str, ...] = ("playbooks/llm", "playbooks/web")) -> list[PlaybookDoc]:
-    """載入全部知識源;單檔損壞跳過但保留其餘(知識庫可用性優先)。"""
+def load_library(dirs: tuple[str, ...] = ("playbooks/llm", "playbooks/web"),
+                 *, errors: list[str] | None = None) -> list[PlaybookDoc]:
+    """載入全部知識源;單檔損壞跳過但保留其餘(知識庫可用性優先)。
+
+    Neon review 1.3(HIGH):舊實作 `except Exception: continue` 把 YAML
+    語法錯、根節點非 mapping、安全閘門失敗全部無聲吞棄 —— 劇本「消失」
+    而 nobody knows，對以知識庫為生命線的 agent 是靜默降級事故。
+    現在每個跳過都寫 stderr，並可經 `errors` 收集器讓呼叫端/測試斷言。
+    """
+    import sys
     docs: list[PlaybookDoc] = []
     for d in _dirs(dirs):
         is_llm = d.name == "llm"
         for f in sorted(d.glob("*.yaml")):
             try:
-                raw = yaml.safe_load(f.read_text(encoding="utf-8")) or {}
+                raw = yaml.safe_load(f.read_text(encoding="utf-8"))
+                if not isinstance(raw, dict):
+                    raise ValueError("playbook root must be a YAML mapping")
                 if is_llm:
                     PlaybookLoader.validate(raw)  # 安全閘門同執行路徑
                     docs.append(_from_llm(raw, str(f)))
                 elif raw.get("steps"):  # 方法論格式:steps 為 dict 或 list 皆可
                     docs.append(_from_method(raw, str(f)))
-            except Exception:  # noqa: BLE001 — 損壞劇本不入庫
-                continue
+                else:
+                    raise ValueError("methodology playbook missing non-empty 'steps'")
+            except Exception as e:  # noqa: BLE001 — 損壞劇本不入庫,但必須發聲
+                msg = f"[knowledge] skipping {f.name}: {e.__class__.__name__}: {e}"
+                if errors is not None:
+                    errors.append(msg)
+                print(msg, file=sys.stderr)
     return docs
 
 
@@ -170,6 +185,10 @@ def search(lib: list[PlaybookDoc], *, query: str | None = None,
     if query:
         q = query.lower()
         words = re.findall(r"\w+", q)
+        if not words:
+            # 純標點查詢(如「---」)在舊實作裡 words=[] → all() 恆真 →
+            # 回傳全庫。無詞可匹配就回空,讓呼叫端如實知道沒查到。
+            return []
 
         def hit(d: PlaybookDoc) -> bool:
             blob = " ".join([d.id, d.name, d.owasp, d.summary] +
@@ -178,9 +197,11 @@ def search(lib: list[PlaybookDoc], *, query: str | None = None,
             # 多詞查詢:全部詞都要命中
             return all(w in blob for w in words)
 
-        def score(d: PlaybookDoc) -> int:
+        def score(d: PlaybookDoc) -> tuple[int, int]:
+            # Neon 1.3:舊公式 sum(2 if all(w in head...) else 1) 讓「標題
+            # 命中 3/4 詞」與「標題 0 命中」同分。改 (整串命中, 標題詞數)。
             head = f"{d.id} {d.name} {d.owasp}".lower()
-            return sum(2 if all(w in head for w in words) else 1 for w in words)
+            return (1 if q in head else 0, sum(1 for w in words if w in head))
 
         out = sorted((d for d in out if hit(d)), key=score, reverse=True)
     return out

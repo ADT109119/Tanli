@@ -244,12 +244,21 @@ class ScannerBridge:
             return "/workspace/templates"
         return None
 
+    def _zap_wrk(self, job: ScannerJob) -> Path:
+        """ZAP 輸出目錄:每個 job 獨立子目錄(Neon 2.4 併發競態),
+        執行端與解析端共用同一個函式,路徑不可能再漂移。"""
+        return Path(os.environ.get("REDTEAM_ZAP_WRK", "/tmp/redteam-zap-wrk")) / job.job_id
+
     async def _exec(self, job: ScannerJob) -> None:
         """Execute one job in the sandbox (async)."""
         job.status = "running"
         image = IMAGES.get(job.scanner, "busybox:latest")
+        # 容器必須命名(Neon review 4.1 HIGH):kill 掉 `docker run` CLI 進程
+        # 只殺客戶端,daemon 上的容器會繼續活著轟炸目標。逾時時以
+        # `docker rm -f <name>` 真正終結容器,--rm 負責事後清掉殘殼。
+        cname = f"tanli-{job.scanner}-{job.job_id}"
         # docker run --rm <hardening> --network <net> --memory --cpus <image> <args>
-        cmd = ["docker", "run", "--rm", *HARDENING]
+        cmd = ["docker", "run", "--rm", "--name", cname, *HARDENING]
         # Network policy (spec §3.1: egress restricted to target network):
         #  - explicit --network always wins (operator-wired target CIDR net);
         #  - local (127.0.0.0/8 / localhost) targets: host network so the
@@ -270,15 +279,18 @@ class ScannerBridge:
             )
             job.finished_at = time.time()
             return
-        # WSL/Docker Desktop: allow container to reach host's localhost services
-        cmd += ["--add-host", "host.docker.internal:host-gateway"]
+        # 僅本機目標才暴露 host gateway 別名(Neon review 2.4:遠端掃描的
+        # 容器沒有理由能連到宿主 localhost;被攻破的掃描器那條路是白送的)
+        if target_is_local(job.target or ""):
+            cmd += ["--add-host", "host.docker.internal:host-gateway"]
         if job.scanner == "nuclei":
             # Mount templates dir if present (hash-verified templates - spec §5.2)
             templates = Path(
                 os.environ.get("REDTEAM_NUCLEI_TEMPLATES", "/tmp/redteam-nuclei-templates")
             )
             templates.mkdir(exist_ok=True)
-            cmd += ["-v", f"{templates}:/workspace/templates"]
+            # 掛載一律 :ro(Neon 2.4):掃描器被攻破也不該能寫回宿主模板目錄
+            cmd += ["-v", f"{templates}:/workspace/templates:ro"]
             # Only mount -t when the dir actually contains templates. An empty
             # default dir (fresh machine) would make nuclei load ZERO templates
             # and silently report "no findings" (false sense of security).
@@ -299,8 +311,8 @@ class ScannerBridge:
         if job.scanner == "zap":
             # ZAP needs more memory + uses zap-<mode>.py as entrypoint,
             # and requires /zap/wrk mounted for report output (-J)
-            wrk = Path(os.environ.get("REDTEAM_ZAP_WRK", "/tmp/redteam-zap-wrk"))
-            wrk.mkdir(exist_ok=True)
+            wrk = self._zap_wrk(job)
+            wrk.mkdir(parents=True, exist_ok=True)
             # Remove any stale zap-report.json so a crashed/timeout scan cannot
             # feed old findings into this run (agy review: report pollution).
             (wrk / "zap-report.json").unlink(missing_ok=True)
@@ -323,8 +335,10 @@ class ScannerBridge:
                 stderr=asyncio.subprocess.PIPE,
             )
             out, err = await asyncio.wait_for(proc.communicate(), timeout=self.sandbox.timeout)
-            job.stdout = out.decode()
-            job.stderr = err.decode()
+            # errors="replace"(Neon 4.1):掃描器輸出摻非 UTF-8 bytes 時,
+            # 裸 .decode() 的 UnicodeDecodeError 會把成功掃描判成失敗
+            job.stdout = out.decode("utf-8", "replace")
+            job.stderr = err.decode("utf-8", "replace")
             job.finished_at = time.time()
             if job.scanner == "nuclei" and job.stdout.strip():
                 job.result = self._parse_nuclei_jsonl(job.stdout)
@@ -334,9 +348,8 @@ class ScannerBridge:
                 # a head-truncation could silently drop the finding.
                 job.result = {"raw": job.stdout[-4000:]}
             elif job.scanner == "zap":
-                wrk = Path(os.environ.get("REDTEAM_ZAP_WRK", "/tmp/redteam-zap-wrk"))
                 job.result = self._parse_zap_summary(
-                    job.stdout, json_path=str(wrk / "zap-report.json")
+                    job.stdout, json_path=str(self._zap_wrk(job) / "zap-report.json")
                 )
                 if job.result:
                     # record the mode so reports can say full vs baseline (P2)
@@ -352,12 +365,26 @@ class ScannerBridge:
             # Spec §3.1: on timeout, kill and mark partial (not a hard failure),
             # preserving any partial output collected so far.
             job.status = "partial"
+            # 先殺 CLI,再對 daemon 上的容器本體重下 `docker rm -f`
+            # (Neon 4.1 HIGH:proc.kill() 只殺 docker 客戶端,容器會變成
+            #  孤兒繼續對目標發包 — 對紅隊工具這是 RoE 事故,不是綠化問題)
             if proc:
                 proc.kill()
                 try:
                     await asyncio.wait_for(proc.communicate(), timeout=5)
                 except Exception:  # noqa: BLE001
                     pass  # already dead or unresponsive; avoid zombie
+            try:
+                await asyncio.wait_for(
+                    asyncio.create_subprocess_exec(
+                        "docker", "rm", "-f", cname,
+                        stdout=asyncio.subprocess.DEVNULL,
+                        stderr=asyncio.subprocess.DEVNULL),
+                    timeout=15)
+                job.stderr += "\n[container force-removed on timeout]"
+            except Exception as e:  # noqa: BLE001
+                job.stderr += ("\n[容器終結失敗,可能仍在運轉,"
+                               f"請手動 docker ps 檢查 {cname}:{e}]")
             # Keep whatever output was captured (communicate timed out, so empty;
             # but the marker lets the caller know scanning was cut short).
             job.stderr += "\n[scanner job timeout - partial]"

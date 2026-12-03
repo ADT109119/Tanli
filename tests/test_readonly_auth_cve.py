@@ -197,7 +197,7 @@ def test_query_ghsa_encodes_product_with_spaces(monkeypatch):
     captured = {}
 
     class FakeResp:
-        def read(self):
+        def read(self, *_a):  # _read_capped 會帶上限參數
             return b"[]"
 
         def __enter__(self):
@@ -211,7 +211,9 @@ def test_query_ghsa_encodes_product_with_spaces(monkeypatch):
         captured["accept"] = req.get_header("Accept")
         return FakeResp()
 
-    monkeypatch.setattr(vw.urllib.request, "urlopen", fake_urlopen)
+    # Neon 2.3:外發改走守門出口 _open(拒跨主機重導向+讀取上限),
+    # 打樁點必須跟著搬;打 urlopen 會繞過守門測到已不存在的路徑。
+    monkeypatch.setattr(vw, "_open", fake_urlopen)
     out = vw.query_ghsa("Apache HTTP Server", "generic")
     assert out == []
     assert " " not in captured["url"], f"URL 殘留未 encode 空格: {captured['url']}"
@@ -226,7 +228,7 @@ def test_query_ghsa_422_becomes_actionable_error(monkeypatch):
     def boom(req, timeout=None):
         raise urllib.error.HTTPError(req.full_url, 422, "Unprocessable Entity", {}, None)
 
-    monkeypatch.setattr(vw.urllib.request, "urlopen", boom)
+    monkeypatch.setattr(vw, "_open", boom)
     with pytest.raises(ValueError) as ei:
         vw.query_ghsa("Apache HTTP Server", "generic")
     assert "NVD" in str(ei.value)  # 指路正確降級方向
@@ -241,7 +243,7 @@ def test_get_json_accept_per_host(monkeypatch):
     captured = {}
 
     class FakeResp:
-        def read(self):
+        def read(self, *_a):  # _read_capped 會帶上限參數
             return b"{}"
 
         def __enter__(self):
@@ -254,7 +256,7 @@ def test_get_json_accept_per_host(monkeypatch):
         captured[req.full_url.split("/")[2]] = req.get_header("Accept")
         return FakeResp()
 
-    monkeypatch.setattr(cl.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(cl, "_open", fake_urlopen)
     cl._get_json("https://services.nvd.nist.gov/rest/json/cves/2.0?cveId=CVE-2024-38477")
     cl._get_json("https://api.github.com/advisories?cve_id=CVE-2024-38477")
     cl._get_json("https://api.first.org/data/v1/epss?cve=CVE-2024-38477")
@@ -271,7 +273,7 @@ def test_get_json_host_strict_match_no_token_leak(monkeypatch):
     captured = {}
 
     class FakeResp:
-        def read(self):
+        def read(self, *_a):  # _read_capped 會帶上限參數
             return b"{}"
 
         def __enter__(self):
@@ -286,8 +288,8 @@ def test_get_json_host_strict_match_no_token_leak(monkeypatch):
         captured["auth"] = req.get_header("Authorization")
         return FakeResp()
 
-    monkeypatch.setenv("GITHUB_TOKEN", "ghp_sensitivetoken")
-    monkeypatch.setattr(cl.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_se...oken")
+    monkeypatch.setattr(cl, "_open", fake_urlopen)
     # query string 內含 api.github.com 字樣的 NVD 查詢
     cl._get_json("https://services.nvd.nist.gov/rest/json/cves/2.0"
                  "?keywordSearch=api.github.com+vulnerability")

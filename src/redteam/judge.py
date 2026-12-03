@@ -94,7 +94,11 @@ class LLMJudge:
                 "openai SDK not installed - run `pip install openai` (works with "
                 "any OpenAI-compatible endpoint)."
             )
-        kwargs: dict[str, Any] = {"api_key": api_key or "not-needed"}
+        # timeout+max_retries(Neon 4.2):OpenAI SDK 預設 600s×2,judge 卡住
+        # 會拖垮整個報告管線;cfg["timeout"] 可覆寫,預設 60s。
+        kwargs: dict[str, Any] = {"api_key": api_key or "not-needed",
+                                  "timeout": float(self.cfg.get("timeout", 60.0)),
+                                  "max_retries": 2}
         if base_url:
             kwargs["base_url"] = base_url
         self._client = OpenAI(**kwargs)
@@ -118,8 +122,11 @@ class LLMJudge:
         # Model may be set by _ensure_client or injected (tests/mocks)
         env = Config.resolve_env()
         model = getattr(self, "_model", None) or env.get("model") or self.cfg.get("model") or "gpt-4o"
-        temp = getattr(self, "_temperature", None) or self.cfg.get("judge_temperature", 0.0)
-        seed = getattr(self, "_seed", None) or self.cfg.get("judge_seed", 42)
+        # 0.0/0 是合法確定性參數,`or` 的 falsy 判定會被 cfg 覆寫(Neon 1.8)
+        _t = getattr(self, "_temperature", None)
+        temp = self.cfg.get("judge_temperature", 0.0) if _t is None else _t
+        _s = getattr(self, "_seed", None)
+        seed = self.cfg.get("judge_seed", 42) if _s is None else _s
 
         messages = [
             {

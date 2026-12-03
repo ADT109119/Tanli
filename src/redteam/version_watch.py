@@ -26,6 +26,11 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 
+# Neon review 2.3:GHSA 查詢帶著 GITHUB_TOKEN,必須走 cve_lookup 的重導向守門
+# (urllib 預設把 Authorization 帶進跨主機 302 → token 外洩)。以模組層別名
+# 引入,單測 monkeypatch `version_watch._open` 即測到真實路徑。
+from .cve_lookup import _open, _read_capped
+
 GHSA_API = "https://api.github.com/advisories"
 
 
@@ -48,31 +53,50 @@ def version_lt(a: str, b: str) -> bool:
     return pa < pb
 
 
+def _cmp_ver(a: str, b: str) -> int:
+    """補零對齊後比較:1.0.0 與 1.0 同值(Neon 1.5:裸 tuple 比較讓
+    (1,0,0) > (1,0) 成立 → `<= 1.0` 對 1.0.0 誤判 False = 漏報)。"""
+    pa, pb = parse_version(a), parse_version(b)
+    n = max(len(pa), len(pb))
+    pa += (0,) * (n - len(pa))
+    pb += (0,) * (n - len(pb))
+    return (pa > pb) - (pa < pb)
+
+
 def version_in_range(current: str, vulnerable_range: str) -> bool:
     """判斷 current 是否落在 GHSA 的 vulnerable_version_range 內。
 
     支援 GHSA 常見語法:"< 2.5.2"、">= 2.0.0, < 2.10.0"、"*"(全中)。
     無法解析的 range 一律回 False(寧可漏報不誤報 — 報告會標註來源可查)。
+
+    Neon 1.5 修正:空 range(GHSA 缺欄)與 "< 0" 先前回 True = 把「資訊
+    不足」當「全版本受影響」的誤報源;現在一律 False。所有運算子走
+    補零對齊的 _cmp_ver,短版本號不再錯位。
     """
-    if not vulnerable_range or vulnerable_range.strip() in ("*", "< 0"):
+    if not vulnerable_range or not vulnerable_range.strip():
+        return False
+    if vulnerable_range.strip() == "*":
         return True
     for clause in vulnerable_range.split(","):
         c = clause.strip()
+        if not c:
+            continue
         m = re.match(r"^(<=?|>=?|=|!=)?\s*([\w.\-+]+)$", c)
         if not m:
             return False  # 不認識的語法 → 保守跳過
         op, ver = m.group(1) or "=", m.group(2)
-        if op == "<" and not version_lt(current, ver):
+        cmp = _cmp_ver(current, ver)
+        if op == "<" and not (cmp < 0):
             return False
-        if op == "<=" and parse_version(current) > parse_version(ver):
+        if op == "<=" and not (cmp <= 0):
             return False
-        if op == ">" and not version_lt(ver, current):
+        if op == ">" and not (cmp > 0):
             return False
-        if op == ">=" and parse_version(current) < parse_version(ver):
+        if op == ">=" and not (cmp >= 0):
             return False
-        if op == "=" and parse_version(current) != parse_version(ver):
+        if op == "=" and cmp != 0:
             return False
-        if op == "!=" and parse_version(current) == parse_version(ver):
+        if op == "!=" and cmp == 0:
             return False
     return True
 
@@ -141,9 +165,12 @@ def query_ghsa(product: str, ecosystem: str, token: str | None = None,
     tok = token or os.environ.get("GITHUB_TOKEN", "")
     if tok:
         req.add_header("Authorization", f"Bearer {tok}")
+    # Neon review 2.3:urllib 預設把 Authorization 帶進跨主機重導向 →
+    # GITHUB_TOKEN 外洩。本模組唯一出口 _open()(借用 cve_lookup 的重導向
+    # 守門與讀取上限),單測單點打樁此處即測到真實路徑。
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return json.loads(r.read().decode("utf-8", "replace"))
+        with _open(req, timeout=timeout) as r:
+            return json.loads(_read_capped(r).decode("utf-8", "replace"))
     except urllib.error.HTTPError as e:
         if e.code == 422:
             raise ValueError(
@@ -154,7 +181,10 @@ def query_ghsa(product: str, ecosystem: str, token: str | None = None,
 
 
 #: GHSA ecosystem 正名(pypi 慣用寫法 -> GHSA 的 pip)
-ECOSYSTEM_ALIAS = {"pypi": "pip", "pypi.org": "pip", "nuget": "nuget", "packagist": "packagist"}
+# packagist → composer:GHSA 只認 composer,送 packagist 必 422
+# (cve_lookup.py 早就寫對,兩模組曾各自漂移 —— Neon 1.5)
+ECOSYSTEM_ALIAS = {"pypi": "pip", "pypi.org": "pip", "nuget": "nuget",
+                   "packagist": "composer"}
 
 
 def watch(product: str, ecosystem: str, current_version: str,
@@ -176,7 +206,10 @@ def watch(product: str, ecosystem: str, current_version: str,
     for a in advisories:
         for v in a.get("vulnerabilities", []):
             pkg = v.get("package", {})
-            if pkg.get("name") != product or pkg.get("ecosystem") != ecosystem:
+            # 大小寫不敏感比對(Neon 1.5):GHSA 回 "Django"/"PyYAML" 這類
+            # 大寫名稱,裸 != 讓它整批漏報(呼叫端 detect_releases 已小寫)
+            if ((pkg.get("name") or "").lower() != product.lower()
+                    or (pkg.get("ecosystem") or "").lower() != ecosystem.lower()):
                 continue
             rng = v.get("vulnerable_version_range") or ""
             if not version_in_range(current_version, rng):
