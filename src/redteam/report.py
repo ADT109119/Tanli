@@ -63,9 +63,14 @@ def redact(data: str, mode: str = "auto") -> str:
     data = re.sub(
         r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
         "[REDACTED PRIVATE KEY]", data)
-    # API key / token: keep first4 last4;含連字號/底線變體(sk-proj-…, sk-ant-…)
-    # 與 Stripe 底線式(sk_live_/rk_live_,Neon 2.2)
-    data = re.sub(r"((?:sk|rk)[-_][A-Za-z0-9_-]{4})[A-Za-z0-9_-]+([A-Za-z0-9_-]{4})", r"\1****\2", data)
+    # API key / token: keep first4 last4。驗證審查 HIGH-5:舊規則
+    # (?:sk|rk)[-_] 無左邊界 → risk_assessment/network_configuration/
+    # task_description 等正常英文識別字全被遮成 ****。收緊為:
+    #   sk-*(連字號系:sk-proj-/sk-ant-/sk-demo…)或 sk_live_/sk_test_/
+    #   rk_live_/rk_test_(Stripe 底線式),且前一字元不可為英數字/底線/連字號。
+    data = re.sub(
+        r"(?<![A-Za-z0-9_-])((?:sk-[A-Za-z0-9_-]{4}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9_-]{4}))"
+        r"[A-Za-z0-9_-]+([A-Za-z0-9_-]{4})", r"\1****\2", data)
     # GitHub(ghp_/gho_/ghu_/ghs_/ghr_/github_pat_)、Google(AIza)、Slack(xox*)、
     # GitLab(glpat-)、HF(hf_)等固定前綴金鑰(Neon 2.2:redact 先前全漏)
     data = re.sub(r"\b(gh[pousr]_|github_pat_|AIza|xox[baprs]-|glpat-|hf_)[A-Za-z0-9_-]{12,}\b",
@@ -74,20 +79,39 @@ def redact(data: str, mode: str = "auto") -> str:
     data = re.sub(r"\b((?:AKIA|ASIA)[0-9A-Z]{4})[0-9A-Z]{8,}\b", r"\1****", data)
     # JWT: keep only the header prefix + last4 of signature; mask payload & sig body
     data = re.sub(r"(eyJ[A-Za-z0-9_-]{4})[A-Za-z0-9_-]*\.([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]{4})[A-Za-z0-9_-]*", r"\1.****.\3", data)
-    # Bearer/Basic/Token Authorization headers:完整 Base64 字元集,防 + 或 =
-    # 後段裸露;Basic 內嵌 base64(user:pass)同樣一鍋端(Neon 2.2)
-    data = re.sub(r"((?:Bearer|Basic|Token)\s+)[A-Za-z0-9._~+/=-]{8,}", r"\1****",
-                  data, flags=re.IGNORECASE)
+    # Bearer/Basic/Token Authorization headers(Neon 2.2 + 驗證審查 HIGH-5):
+    # 舊規則對純英文散文大面積誤傷("Basic authentication is enabled"、
+    # "Token validation and token expiration")。收緊為:
+    #   Bearer → 後接的值須含數字/符號/大小寫混合(憑證形態)才遮;
+    #   Basic/Token → 必須在 Authorization: / Authorization = 上下文才遮。
+    data = re.sub(
+        r"(?<![A-Za-z0-9])(Bearer\s+)"
+        r"(?=[A-Za-z0-9._~+/=-]*(?:[0-9._~+/=-]|[A-Z][a-z]|[a-z][A-Z]))"
+        r"[A-Za-z0-9._~+/=-]{8,}", r"\1****", data, flags=re.IGNORECASE)
+    data = re.sub(
+        r"(?<![A-Za-z0-9])((?:Authorization\s*[:=]\s*[\"']?\s*)"
+        r"(?:Basic|Token)\s+)[A-Za-z0-9._~+/=-]{8,}", r"\1****",
+        data, flags=re.IGNORECASE)
     # URL 內嵌憑證 scheme://user:pass@host(Neon 2.2)
     data = re.sub(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]+:)([^@\s/]+)(@)", r"\1****\3", data)
-    # .env / config 機密賦值行(PASSWORD=/SECRET_KEY=/API_KEY=…,Neon 2.2)。
-    # 已含 **** 的值跳過:前序 sk-/JWT 規則已做出 first4/last4 品質更好的遮罩,
-    # 這條不得把它蓋成整串 ****(回歸測試 test_attach_exfil_closes_loop 鎖住)。
+    # .env / config 機密賦值行(Neon 2.2 + 驗證審查 HIGH-6)。舊規則四個洞:
+    #   (1) \b 與 _ 互斥 → OPENAI_API_KEY/MYSQL_PASSWORD 等前綴鍵名全漏;
+    #   (2) JSON 鍵值 {"password": "..."} 鍵名後有引號 → 全漏;
+    #   (3) 負向前瞻 (?!\S*\*\*\*\*) 跨過 ;/, 分隔符 → 同行後段有 ****
+    #       就整段跳過(明碼漏放);
+    #   (4) 引號內含空白的值("my secret pass")首詞 <4 字元 → 整條漏。
+    # 新規則:鍵名允許任意前綴;引號值與裸值兩分支各自在「值內部」檢查
+    # ****(不跨分隔符);已含 **** 的值跳過(前序 sk-/JWT 規則的
+    # first4/last4 遮罩品質更好,回歸測試 test_attach_exfil_closes_loop 鎖住)。
     data = re.sub(
-        r"(?i)\b((?:db_)?password|passwd|secret(?:_key)?|api[_-]?key|access[_-]?token"
-        r"|client[_-]?secret|aws_secret_access_key)(\s*[:=]\s*[\"']?)(?!\S*\*\*\*\*)"
-        r"([^\s\"',;]{4,})",
-        r"\1\2****", data)
+        r"(?i)\b([A-Z0-9_]*(?:password|passwd|secret(?:_key)?|api[_-]?key"
+        r"|access[_-]?token|client[_-]?secret|private[_-]?key"
+        r"|aws_secret_access_key))([\"']?\s*[:=]\s*)"
+        r"(?:([\"'])(?![^\"'\r\n]*\*\*\*\*)([^\"'\r\n]{4,})\3"
+        r"|(?!\s*[\"'])(?![^\s\"',;\r\n]*\*\*\*\*)([^\s\"',;\r\n]{4,}))",
+        lambda m: (f"{m.group(1)}{m.group(2)}{m.group(3) or ''}****"
+                   f"{m.group(3) or ''}"),
+        data)
     # Cookie / Set-Cookie 標頭:大小寫不敏感(HTTP/2 為小寫),逐對遮蔽所有 name=value,
     # 只保留 Path/Domain/SameSite/Max-Age/Expires 等非機密屬性
     data = re.sub(r"((?:Set-)?Cookie:\s*)([^\r\n]+)", _mask_cookie_pairs, data,
@@ -256,8 +280,9 @@ def _remediation_for(f) -> str:
     if owasp in REMEDIATION_BY_OWASP:
         return REMEDIATION_BY_OWASP[owasp]
     # 自由文本 OWASP(如 "OWASP A01:2021 — Broken Access Control")先正規化
-    # 成 code 再查表,否則 §5 歸 A01、§6 卻退回通用建議(Neon 1.4 兩節打架)
-    code = extract_owasp_code(owasp, "")
+    # 成 code 再查表,否則 §5 歸 A01、§6 卻退回通用建議(Neon 1.4 兩節打架)。
+    # 驗證審查 LOW-3:category 也要掃(owasp_a01_check 這類 code 只在 category)
+    code = extract_owasp_code(owasp, cat)
     if code in REMEDIATION_BY_OWASP:
         return REMEDIATION_BY_OWASP[code]
     # LLMxx 前綴匹配(LLM01x 等變體)

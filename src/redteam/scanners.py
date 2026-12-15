@@ -361,9 +361,11 @@ class ScannerBridge:
                 and (job.result["warn"] > 0 or job.result["fail"] > 0)
             )
             job.status = "completed" if (has_alerts or (proc and proc.returncode == 0)) else "failed"
-        except asyncio.TimeoutError:
+        except (asyncio.TimeoutError, asyncio.CancelledError) as _exc:
             # Spec §3.1: on timeout, kill and mark partial (not a hard failure),
             # preserving any partial output collected so far.
+            # 驗證審查 MEDIUM-3:CancelledError(BaseException 系)也要清理,
+            # 否則 Ctrl+C 取消任務時容器留在背景繼續跑;清理後原樣重拋。
             job.status = "partial"
             # 先殺 CLI,再對 daemon 上的容器本體重下 `docker rm -f`
             # (Neon 4.1 HIGH:proc.kill() 只殺 docker 客戶端,容器會變成
@@ -374,14 +376,23 @@ class ScannerBridge:
                     await asyncio.wait_for(proc.communicate(), timeout=5)
                 except Exception:  # noqa: BLE001
                     pass  # already dead or unresponsive; avoid zombie
+            # 驗證審查 HIGH-2:wait_for(create_subprocess_exec(...)) 只等
+            # fork/exec 拿到 Process 物件,不等 docker rm -f 執行完成 —
+            # event loop 一關清理行程就被截斷,孤兒容器照樣打目標。
+            # 必須 communicate() 收割並檢查退出碼。
             try:
-                await asyncio.wait_for(
-                    asyncio.create_subprocess_exec(
-                        "docker", "rm", "-f", cname,
-                        stdout=asyncio.subprocess.DEVNULL,
-                        stderr=asyncio.subprocess.DEVNULL),
-                    timeout=15)
-                job.stderr += "\n[container force-removed on timeout]"
+                killer = await asyncio.create_subprocess_exec(
+                    "docker", "rm", "-f", cname,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                _, kerr = await asyncio.wait_for(killer.communicate(), timeout=15)
+                if killer.returncode == 0:
+                    job.stderr += "\n[container force-removed on timeout]"
+                else:
+                    msg = (kerr or b"").decode("utf-8", "replace").strip()
+                    job.stderr += (f"\n[容器終結失敗(rc={killer.returncode}),"
+                                   f"可能仍在運轉,請手動 docker ps 檢查 {cname}: {msg}]")
             except Exception as e:  # noqa: BLE001
                 job.stderr += ("\n[容器終結失敗,可能仍在運轉,"
                                f"請手動 docker ps 檢查 {cname}:{e}]")
@@ -389,6 +400,8 @@ class ScannerBridge:
             # but the marker lets the caller know scanning was cut short).
             job.stderr += "\n[scanner job timeout - partial]"
             job.finished_at = time.time()
+            if isinstance(_exc, asyncio.CancelledError):
+                raise  # 清理完成,取消語意原樣傳遞(驗證審查 MEDIUM-3)
         except Exception as e:  # noqa: BLE001
             job.status = "failed"
             job.stderr = str(e)

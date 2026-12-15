@@ -64,6 +64,7 @@ class DockerSandbox:
         try:
             proc = subprocess.run(
                 docker_cmd, capture_output=True, text=True,
+                encoding="utf-8", errors="replace",  # 驗證審查 MEDIUM-3
                 timeout=timeout or self.timeout,
             )
             result = SandboxResult(job_id, proc.returncode, proc.stdout, proc.stderr)
@@ -94,11 +95,17 @@ class DockerSandbox:
             )
             try:
                 out, err = await asyncio.wait_for(proc.communicate(), timeout=job_timeout)
-                live.stdout = out.decode()
-                live.stderr = err.decode()
+                live.stdout = out.decode("utf-8", "replace")  # MEDIUM-3
+                live.stderr = err.decode("utf-8", "replace")
                 live.exit_code = proc.returncode
-            except asyncio.TimeoutError:
+            except (asyncio.TimeoutError, asyncio.CancelledError) as _exc:
+                # MEDIUM-3:kill 後必須 wait() 收割避免僵屍;CancelledError
+                # 清理後原樣重拋(取消語意不吞)
                 proc.kill()
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=5)
+                except Exception:  # noqa: BLE001
+                    pass
                 # proc.kill() 只殺 docker CLI — 容器本體必須單獨終結,
                 # 否則它在 daemon 上無限期續跑(Neon review 4.1)
                 try:
@@ -113,6 +120,8 @@ class DockerSandbox:
                 live.partial = True
                 live.status = "killed"
                 live.stderr += f"\n[job timeout after {job_timeout}s]"
+                if isinstance(_exc, asyncio.CancelledError):
+                    raise
             else:
                 live.status = "completed"
         except Exception as e:  # noqa: BLE001

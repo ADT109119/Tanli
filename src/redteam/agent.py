@@ -488,16 +488,28 @@ class AgentTools:
             return ToolResult(False, {"blocked": "read_only"},
                               "BLOCKED by read-only fuse — nuclei CVE 模板可能送出"
                               " POST/寫入載荷,唯讀模式禁行(如實回報,勿臆測結果)")
+        # 驗證審查 MEDIUM-5:RoE allowed_methods 只允許安全方法時,nuclei
+        # 模板可能送 POST/寫入載荷 → 禁行(與 read-only 保險絲同理由)。
+        _am = getattr(self.http, "allowed_methods", None)
+        if _am and not (_am - {"GET", "HEAD", "OPTIONS"}):
+            return ToolResult(False, {"blocked": "read_only"},
+                              "BLOCKED by RoE allowed_methods — 僅允許安全方法時禁行 nuclei")
         # ScopeGuard 補驗(Neon review 2.1):容器發包不經 RedTeamHTTP,
         # 必須在這裡手動過 guard,否則已簽憑證只授權 A 主機時 nuclei 可掃 B。
+        # MEDIUM-5:GET 通過不代表 POST 通過 — 憑證可能只授權安全方法,
+        # 模板卻送寫入載荷,故 GET 與 POST 都要過;excluded_paths 同驗。
         if self.http.guard:
             try:
                 host, port, path = self.http._split(self.target)
             except ValueError:
                 return ToolResult(False, {"blocked": "scope"}, "BLOCKED:非法 target URL")
-            if not self.http.guard.check(host, port, path, "GET"):
+            if not (self.http.guard.check(host, port, path, "GET")
+                    and self.http.guard.check(host, port, path, "POST")):
                 return ToolResult(False, {"blocked": "scope"},
-                                  "BLOCKED by ScopeGuard(target 不在授權範圍)")
+                                  "BLOCKED by ScopeGuard(target 不在授權範圍或未授權非安全方法)")
+            if self.http._is_excluded_path(path):
+                return ToolResult(False, {"blocked": "read_only"},
+                                  "BLOCKED by RoE excluded_paths")
         if self.docker_bridge is None:
             return ToolResult(False, None, "Docker 不可用 → nuclei 動態嘗試不可行(如實回報,勿臆測結果)")
         self.probe_count += 1
@@ -589,9 +601,14 @@ class OpenAIBrain:
         from openai import OpenAI
         # timeout+max_retries(Neon 4.2):OpenAI SDK 預設 600s×2 retry=單步
         # 最壞卡 30 分鐘;agent 每步都該在有限時間回報而非無限期凍結。
-        _tmo = os.environ.get("REDTEAM_LLM_TIMEOUT") or cfg.get("agent_timeout") or 120.0
+        # 驗證審查 LOW-2:環境變數值是字串,float() 直接拋會擊垮整個 agent
+        _tmo_raw = os.environ.get("REDTEAM_LLM_TIMEOUT") or cfg.get("agent_timeout") or 120.0
+        try:
+            _tmo = float(_tmo_raw)
+        except (TypeError, ValueError):
+            _tmo = 120.0
         kwargs: dict[str, Any] = {"api_key": api_key or "not-needed",
-                                  "timeout": float(_tmo),
+                                  "timeout": _tmo,
                                   "max_retries": 2}
         if base_url:
             kwargs["base_url"] = base_url
@@ -724,7 +741,9 @@ def compress_messages(messages: list[dict], *, keep_recent: int = 8,
                 and c.startswith("[tool ") and len(c) > max_tool_chars):
             # 以「去尾標記後的本體」再壓:支援 1200→600 二段深度壓縮,且目標
             # 回應裡碰巧含 "[compressed" 子字串不再讓它永遠壓不掉(Neon 1.1)。
-            base = c.rsplit("\n[compressed:", 1)[0] if "\n[compressed:" in c else c
+            # 驗證審查 LOW-2:rsplit 對「目標回應內文碰巧含 \n[compressed:」
+            # 會把有效頭部提前截斷 — 只剝除我們加在尾端的那條標記。
+            base = re.sub(r"\n\[compressed: 原 \d+ 字元,中段省略。[^\]]*\]$", "", c)
             suffix = (f"\n[compressed: 原 {len(base)} 字元,中段省略。"
                       "完整內容在 transcript / workspace tool-outputs,"
                       "可用 read_tool_output 檢索]")
@@ -833,7 +852,8 @@ def run_agent(tools: AgentTools, brain, *, goal: str, max_steps: int = 30,
             # Neon 1.2 加固:空回覆/"(no summary)"(thinking 吃掉 max_tokens 的
             # 簽名)首次同樣給提示不直接終止;最後一步不再 continue(否則
             # for-else 把這條唯一結論丟掉),直接以該文字收尾。
-            text = out["final"]
+            # 驗證審查 LOW-2:out["final"] 可能是 None → .strip() 炸
+            text = str(out.get("final") or "")
             is_last_step = step_i >= max_steps - 1
             budget_exhausted = bool(token_budget and result.tokens > token_budget)
             meaningful = text.strip() and text.strip() != "(no summary)"
@@ -862,7 +882,10 @@ def run_agent(tools: AgentTools, brain, *, goal: str, max_steps: int = 30,
                 f"{tools.probe_count} 次探測 / {result.steps} 步。")
             break
 
-        tool, args = out.get("tool", ""), out.get("args", {})
+        # 驗證審查 LOW-2:add_finding/finish 不經 tools.call(),自訂 brain
+        # 或異常回應吐 args=None/[] 時 args.get 會 AttributeError
+        tool, _raw_args = out.get("tool", ""), out.get("args", {})
+        args = _raw_args if isinstance(_raw_args, dict) else {}
         narration_streak = 0  # 正常工具呼叫 → 重置旁白計數
         empty_streak = 0
         if tool == "add_finding":
@@ -870,7 +893,11 @@ def run_agent(tools: AgentTools, brain, *, goal: str, max_steps: int = 30,
             # 型別防禦(Neon 1.2):LLM 可能吐 confidence="high"/None —
             # float() 直接拋會擊垮整個迴圈並遺失全部 findings。
             try:
-                _conf = min(max(float(args.get("confidence", 0.6)), 0.0), 1.0)
+                # 驗證審查 LOW-2:confidence="nan" 會通過 min/max 讓
+                # triage_score 變 NaN → 顯式夾掉
+                import math as _math
+                _conf = float(args.get("confidence", 0.6))
+                _conf = 0.6 if _math.isnan(_conf) else min(max(_conf, 0.0), 1.0)
             except (TypeError, ValueError):
                 _conf = 0.6
             _reach = str(args.get("reachability") or "direct")

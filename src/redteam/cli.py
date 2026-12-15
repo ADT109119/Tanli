@@ -455,19 +455,23 @@ def scan(
     if scanner == "all":
         console.print("[bold cyan]Running all scanners (nuclei + sqlmap + zap)...[/]")
         for s in scanners:
-            if s == "nuclei":
-                job = bridge.nuclei_runner(
-                    target, templates=templates, tags=tags,
-                    severity=nuclei_severity, exclude_protocols=nuclei_exclude_protocols,
-                )
-            elif s == "sqlmap":
-                job = bridge.sqlmap_runner(target)
-            else:
-                job = bridge.zap_api_scan(target, mode=zap_mode, api_format=zap_api_format)
-            console.print(f"[cyan]▶ {s} job {job.job_id}[/]")
-            # 逐 scanner 捕錯(Neon 1.8):read-only 下 sqlmap 直接 raise,
-            # 舊實作會炸掉整個命令並丟失已完成 nuclei 的結果與報告。
+            # 逐 scanner 捕錯(Neon 1.8 + 驗證審查 HIGH-3):read-only 下
+            # sqlmap_runner()/zap_api_scan() 在「建構 job」階段就 raise
+            # ValueError — 舊實作只包住 bridge.start(),job 建構仍在 try 外,
+            # --read-only 下必然當機並丟失 nuclei 結果。整段包進同一 try。
             try:
+                if s == "nuclei":
+                    job = bridge.nuclei_runner(
+                        target, templates=templates, tags=tags,
+                        severity=nuclei_severity,
+                        exclude_protocols=nuclei_exclude_protocols,
+                    )
+                elif s == "sqlmap":
+                    job = bridge.sqlmap_runner(target)
+                else:
+                    job = bridge.zap_api_scan(target, mode=zap_mode,
+                                              api_format=zap_api_format)
+                console.print(f"[cyan]▶ {s} job {job.job_id}[/]")
                 asyncio.run(bridge.start(job))
             except Exception as e:  # noqa: BLE001
                 console.print(f"[yellow]{s} 跳過:{e}[/]")
@@ -476,20 +480,34 @@ def scan(
             if job.result:
                 results[s] = job.result
     else:
-        if scanner == "nuclei":
-            job = bridge.nuclei_runner(
-                target, templates=templates, tags=tags,
-                severity=nuclei_severity, exclude_protocols=nuclei_exclude_protocols,
-            )
-        elif scanner == "sqlmap":
-            job = bridge.sqlmap_runner(target)
-        else:
-            job = bridge.zap_api_scan(target, mode=zap_mode, api_format=zap_api_format)
-        console.print(f"[cyan]▶ {scanner} job {job.job_id}: {job.args}[/]")
-        asyncio.run(bridge.start(job))
-        _report_job(job)
-        if job.result:
-            results[scanner] = job.result
+        # 驗證審查 HIGH-3(單 scanner 分支):read-only 下 sqlmap_runner()/
+        # zap_api_scan() 在建 job 階段就 raise ValueError — 整段包 try,
+        # 拒絕時友善跳過而非裸 traceback 炸掉整個命令。
+        job = None
+        try:
+            if scanner == "nuclei":
+                job = bridge.nuclei_runner(
+                    target, templates=templates, tags=tags,
+                    severity=nuclei_severity,
+                    exclude_protocols=nuclei_exclude_protocols,
+                )
+            elif scanner == "sqlmap":
+                job = bridge.sqlmap_runner(target)
+            else:
+                job = bridge.zap_api_scan(target, mode=zap_mode,
+                                          api_format=zap_api_format)
+        except ValueError as e:  # read-only 下 sqlmap/ZAP full 直接拒絕
+            console.print(f"[yellow]{scanner} 跳過:{e}[/]")
+        if job is not None:
+            console.print(f"[cyan]▶ {scanner} job {job.job_id}: {job.args}[/]")
+            try:
+                asyncio.run(bridge.start(job))
+            except ValueError as e:  # 執行階段拒絕(如 read-only 容器柵欄)
+                console.print(f"[yellow]{scanner} 跳過:{e}[/]")
+            else:
+                _report_job(job)
+                if job.result:
+                    results[scanner] = job.result
 
     # Convert scanner output -> Findings, then LLM judge, then report
     _judge_and_report(target, results, config_path=config_path, full=full,
@@ -513,10 +531,12 @@ def _judge_and_report(target: str, results: dict[str, Any], *, config_path: str 
     # LLM judge second pass (deterministic params; skipped if unconfigured)
     # judge_temperature/judge_seed 定義在 cfg.llm 頂層(config.py),只傳
     # judge 子字典永遠讀不到(Neon 1.8)
+    # 驗證審查 LOW-4:DEFAULT_CONFIG["llm"] 必含 judge_temperature/judge_seed,
+    # 無條件覆寫會把使用者在 config.yaml llm.judge.* 的明確值蓋掉 → setdefault
     judge_cfg = dict(cfg.llm.get("judge", {}))
     for _k in ("judge_temperature", "judge_seed"):
         if _k in cfg.llm:
-            judge_cfg[_k] = cfg.llm[_k]
+            judge_cfg.setdefault(_k, cfg.llm[_k])
     judge = LLMJudge(judge_cfg)
     llm_available = judge.available
     if not llm_available:
@@ -810,19 +830,28 @@ def agent(
                     _rv = int(_v)
                 except (TypeError, ValueError):
                     continue
-                # RoE 只能收緊、不能放寬 CLI 明示值(紀律是上限不是台詞)
-                _eff = min(_cur, _rv) if _cur else _rv
-                if _nm == "steps":
-                    _eff_steps = _eff
-                elif _nm == "probes":
-                    _eff_probes = _eff
+                # RoE 只能收緊、不能放寬 CLI 明示值(紀律是上限不是台詞)。
+                # 驗證審查 MEDIUM-6:token_budget 的 0 語意是「不限」,
+                # min(200000, 0)=0 會讓 run_agent 解讀成無上限 → 反向放寬;
+                # 0/負數一律視為「RoE 未設上限」跳過。steps/probes 負數夾 0。
+                if _nm == "tokens":
+                    if _rv <= 0:
+                        continue
+                    _eff_tokens = min(_cur, _rv) if _cur > 0 else _rv
                 else:
-                    _eff_tokens = _eff if _cur else _rv
+                    _rv = max(0, _rv)
+                    _eff = min(_cur, _rv) if _cur > 0 else _rv
+                    if _nm == "steps":
+                        _eff_steps = _eff
+                    else:
+                        _eff_probes = _eff
         if eff_read_only != read_only:
             console.print("[yellow]RoE:read_only=true → 強制啟用唯讀保險絲[/]")
 
-    http = RedTeamHTTP(guard=guard, read_only=eff_read_only,
-                       timeout=float(cfg.runtime.get("http_timeout", 30.0)))
+    # 驗證審查 LOW-4:config.py 沒有 http_timeout 鍵(只有 web_timeout),
+    # 讀不存在的鍵讓使用者調 web_timeout 靜默失效 → 改讀 web_timeout 並夾 60s
+    _http_tmo = min(float(cfg.runtime.get("web_timeout", 30.0)), 60.0)
+    http = RedTeamHTTP(guard=guard, read_only=eff_read_only, timeout=_http_tmo)
     # RoE excluded_paths / allowed_methods / rate_limit 實體化
     if roe_file:
         _excl = [str(x) for x in (_roe_raw.get("excluded_paths") or [])]
@@ -856,7 +885,8 @@ def agent(
 
     ws = None
     if workspace_dir.lower() != "none":
-        ws = Workspace.open(target, base=workspace_dir)
+        # 驗證審查 HIGH-6:卸載檔預設脫敏;--full(須簽名憑證)保留原樣
+        ws = Workspace.open(target, base=workspace_dir, redact=not full)
     target_type = detect_target_type(goal or target)
     opplan = build_opplan(target_type, roe)
     brief_parts = [roe.as_prompt_block(), opplan]
@@ -878,15 +908,17 @@ def agent(
         console.print(f"[red]Agent brain 不可用:{e}[/]")
         raise typer.Exit(1)
 
-    console.print(f"[bold cyan]自主 Agent 啟動[/] target={target} steps≤{steps} "
-                  f"probes≤{probes} "
-                  + (f"tokens≤{token_budget}" if token_budget else "tokens=不限")
+    # 驗證審查 MEDIUM-6:橫幅必須印「實際生效值」(RoE 收緊後),否則操作員
+    # 看到的預算與實際執行不符。
+    console.print(f"[bold cyan]自主 Agent 啟動[/] target={target} steps≤{_eff_steps} "
+                  f"probes≤{_eff_probes} "
+                  + (f"tokens≤{_eff_tokens}" if _eff_tokens else "tokens=不限")
                   + (f" window={context_window}" if context_window else ""))
     started_ts = time.strftime("%Y-%m-%d %H:%M")
     result = run_agent(tools, brain,
                        goal=goal or ("雙軌安全評估:識別真實元件/框架 → 產品級 CVE 核實 → "
                                      "動態嘗試確認;記錄所有有證據的發現"),
-                       max_steps=_eff_steps, token_budget=_eff_tokens, console=console,
+                       max_steps=_eff_steps, token_budget=_eff_tokens, console=console,  # noqa: E501
                        engagement_brief=engagement_brief,
                        context_window=context_window,
                        context_compress_at=context_compress_at)
@@ -955,13 +987,28 @@ def agent(
     ck.parent.mkdir(exist_ok=True)
     # 落盤前脫敏(Neon 2.2):transcript 含工具參數(--auth-header 注入的標頭)
     # 與 data_preview(目標回應原文);--full 僅在使用者有簽名憑證時才允許裸寫。
+    # 驗證審查 HIGH-6:先 json.dumps 再 redact 有兩個洞 —
+    # (1) 引號密鑰經 dumps 變 \" 讓 kv 規則認不得 → 明文落盤;
+    # (2) 遮罩字元插入未閉合引號 → 產出非法 JSON。
+    # 改為「遞迴脫敏資料結構 → 再 dumps」,並以 O_CREAT 0600 原子建檔
+    # (舊 write_text+chmod 有 TOCTOU 視窗,預設 umask 0644 先裸寫)。
     from .report import redact as _redact
-    _raw = json.dumps(result.transcript, ensure_ascii=False, indent=1)
-    ck.write_text(_raw if full else _redact(_raw, "auto"), encoding="utf-8")
-    try:
-        os.chmod(ck, 0o600)
-    except OSError:
-        pass
+
+    def _redact_obj(obj):
+        if isinstance(obj, str):
+            return _redact(obj, "auto")
+        if isinstance(obj, list):
+            return [_redact_obj(x) for x in obj]
+        if isinstance(obj, dict):
+            return {_redact_obj(k): _redact_obj(v) for k, v in obj.items()}
+        return obj
+
+    payload = json.dumps(
+        result.transcript if full else _redact_obj(result.transcript),
+        ensure_ascii=False, indent=1)
+    fd = os.open(ck, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(payload)
     console.print(f"[dim]Transcript: {ck}[/]")
 
 

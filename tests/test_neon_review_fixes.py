@@ -11,6 +11,8 @@ Neon xhigh code-review 修訂的回歸測試(2026-12)。
 """
 from __future__ import annotations
 
+import pytest
+
 from redteam.auth import ScopeEntry, ScopeGuard, ScopeStatement, _normalize_host
 from redteam.interactor import RedTeamHTTP
 from redteam.report import redact
@@ -94,6 +96,9 @@ def test_roe_excluded_paths_blocks():
     rec = http.request("GET", "http://127.0.0.1:9/logout")
     assert rec.blocked_by_readonly is True
     assert rec.status is None
-    # 非排除路徑不受影響(此處無服務,預期連線錯誤而非 blocked)
-    rec2 = http.request("GET", "http://127.0.0.1:9/keep")
-    assert rec2.blocked_by_readonly is False
+    # 非排除路徑不受 RoE 影響 — 此處無服務,驗證審查 HIGH-1 修正後
+    # 真實網路錯誤(連線拒接)向外拋 httpx.RequestError,不再被吞成
+    # blocked_by_scope=True(舊行為會誤導 playbook/agent 放棄有效目標)。
+    import httpx
+    with pytest.raises(httpx.RequestError):
+        http.request("GET", "http://127.0.0.1:9/keep")

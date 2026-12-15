@@ -77,10 +77,14 @@ def version_in_range(current: str, vulnerable_range: str) -> bool:
         return False
     if vulnerable_range.strip() == "*":
         return True
+    # 驗證審查 MEDIUM-1:純逗號/全空子句的退化 range 先前落到 return True
+    # (全版本受影響誤報)。至少要有一個可解析子句才算比對過。
+    matched_any = False
     for clause in vulnerable_range.split(","):
         c = clause.strip()
         if not c:
             continue
+        matched_any = True
         m = re.match(r"^(<=?|>=?|=|!=)?\s*([\w.\-+]+)$", c)
         if not m:
             return False  # 不認識的語法 → 保守跳過
@@ -98,7 +102,7 @@ def version_in_range(current: str, vulnerable_range: str) -> bool:
             return False
         if op == "!=" and cmp == 0:
             return False
-    return True
+    return matched_any
 
 
 # ---------------------------------------------------------------------------

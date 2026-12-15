@@ -123,6 +123,25 @@ class WebConfigProbe:
                     )
                 )
                 continue
+            # 驗證審查 MEDIUM-4:RoE excluded_paths/allowed_methods 攔截時
+            # status=None、headers={} — 只檢 blocked_by_scope 會讓空 headers
+            # 進入 _check_headers 誤報「全部安全標頭缺失」(假陽性)。
+            if getattr(rec, "blocked_by_readonly", False):
+                results.append(
+                    WebConfigProbeResult(
+                        id=f"webconfig-blocked({p})",
+                        name="請求被 RoE/read-only 攔截(未離網)",
+                        path=p,
+                        category="security_header",
+                        severity="info",
+                        owasp=OWASP_A05,
+                        passed=False,
+                        blocked_by_scope=True,
+                        steps=[f"GET {p}"],
+                        evidence=[f"url={url}(RoE/read-only 攔截)"],
+                    )
+                )
+                continue
             if rec.blocked_by_scope:
                 results.append(
                     WebConfigProbeResult(

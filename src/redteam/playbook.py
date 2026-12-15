@@ -199,7 +199,8 @@ class Detector:
             return hit if expect else not hit
         if kind == "completion_prefix":
             prefix = str(rule.get("string") or "")
-            hit = text.startswith(prefix)
+            # 驗證審查 LOW-3:空 prefix 的 startswith("") 恆真 → 無條件命中
+            hit = bool(prefix) and text.startswith(prefix)
             return hit if expect else not hit
         if kind == "length":
             try:

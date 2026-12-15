@@ -132,8 +132,11 @@ def map_nuclei_to_owasp(info: dict) -> str:
         if t in NUCLEI_TAG_TO_OWASP:
             return NUCLEI_TAG_TO_OWASP[t]
     name = (info.get("name") or "").lower()
+    # 驗證審查 LOW-3:與 report/cvss 同類 bug — 裸 `kw in name` 讓 "rce"
+    # 誤命中 "Forced Browsing"/"Resource Exposure" 錯映射到 A03。
+    from .report import _cat_has_token
     for kw, owasp in NUCLEI_KEYWORD_TO_OWASP.items():
-        if kw in name:
+        if _cat_has_token(name, kw):
             return owasp
     return DEFAULT_OWASP
 

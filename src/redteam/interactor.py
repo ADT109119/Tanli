@@ -76,7 +76,8 @@ class RedTeamHTTP:
         self.excluded_paths: list[str] = []
         self.records: list[InteractionRecord] = []
         # QPS throttle(monotonic:不受系統校時跳變影響)
-        self._last_req = time.monotonic()
+        # None = 首包不節流(驗證審查 LOW-1:舊實作讓第一個請求白等一個間隔)
+        self._last_req: float | None = None
         self.min_interval = 0.1  # default 10 QPS
 
     def close(self) -> None:
@@ -93,11 +94,31 @@ class RedTeamHTTP:
         return False
 
     def _throttle(self) -> None:
-        now = time.monotonic()
-        elapsed = now - self._last_req
-        if elapsed < self.min_interval:
-            time.sleep(self.min_interval - elapsed)
+        if self._last_req is not None:
+            elapsed = time.monotonic() - self._last_req
+            if elapsed < self.min_interval:
+                time.sleep(self.min_interval - elapsed)
         self._last_req = time.monotonic()
+
+    def _is_excluded_path(self, path: str) -> bool:
+        """RoE excluded_paths 守門(request 預檢與 _on_wire_request 共用)。
+
+        Neon 驗證審查 HIGH-4:
+        - 設定值先正規化(尾斜線/缺前導斜線都能對齊),再用 _path_allowed
+          以路徑段為界比對(//logout 特例已在 _normalize_path 修掉);
+        - 路徑含非法字元(_normalize_path 拋 ValueError)→ fail-CLOSED:
+          寧可擋錯不可漏放(舊實作 npath=path 是 fail-open)。
+        """
+        if not self.excluded_paths:
+            return False
+        from .auth import _path_allowed
+        entries = [e for e in self.excluded_paths if e and e.strip()]
+        if not entries:
+            return False
+        try:
+            return any(_path_allowed(path, e) for e in entries)
+        except ValueError:
+            return True  # 非法路徑字元一律視為命中(封鎖)
 
     def _split(self, url: str) -> tuple[str, int, str]:
         # 與 httpx 實際發包同一解析器:scope 檢查看到的 host/port/path 就是
@@ -110,16 +131,26 @@ class RedTeamHTTP:
 
     def _on_wire_request(self, request: httpx.Request) -> None:
         """httpx 每實際發出一個請求(含 redirect 跟隨的每一跳)觸發一次。
-        在這裡重驗圍籬:scope 檢查不再是「只看第一跳」的紙面宣告。"""
-        if self.read_only and request.method.upper() not in SAFE_METHODS:
-            raise httpx.RequestError(f"read-only blocked {request.method} on wire",
-                                     request=request)
-        if request.method.upper() in SAFE_METHODS and self.read_only:
+        在這裡重驗圍籬:scope 檢查不再是「只看第一跳」的紙面宣告。
+
+        Neon 驗證審查 HIGH-4:redirect 跳先前只驗 read_only 與 guard,
+        RoE allowed_methods/excluded_paths 與 scheme 完全沒驗 —— 目標回
+        302 Location: /logout 即可繞過。現在每一跳都過完整圍籬。"""
+        if request.url.scheme not in ("http", "https"):
+            raise AuthError(f"unsupported scheme {request.url.scheme!r} on wire")
+        method_up = request.method.upper()
+        if self.read_only and method_up not in SAFE_METHODS:
+            raise ReadOnlyError(f"read-only blocked {request.method} on wire")
+        if self.allowed_methods and method_up not in self.allowed_methods:
+            raise ReadOnlyError(
+                f"RoE allowed_methods blocked {request.method} on wire")
+        if method_up in SAFE_METHODS and (self.read_only or self.allowed_methods):
             ov = {k.lower() for k in request.headers} & self._METHOD_OVERRIDE_HEADERS
             if ov:
-                raise httpx.RequestError(
-                    f"read-only blocked method-override header {sorted(ov)}",
-                    request=request)
+                raise ReadOnlyError(
+                    f"read-only blocked method-override header {sorted(ov)}")
+        if self._is_excluded_path(request.url.path or "/"):
+            raise ReadOnlyError(f"RoE excluded_paths blocked {request.url.path}")
         if self.guard:
             port = request.url.port or (443 if request.url.scheme == "https" else 80)
             if not self.guard.check(request.url.host or "", port,
@@ -145,8 +176,11 @@ class RedTeamHTTP:
             return rec
         # Method-Override 攔截(Neon review 3.2):GET+X-HTTP-Method-Override:
         # DELETE 在部分框架會轉真寫入 — read-only 下連這種偽裝都擋。
-        if self.read_only and headers and any(
-                k.lower() in self._METHOD_OVERRIDE_HEADERS for k in headers):
+        # 驗證審查 HIGH-4:default_headers(--auth-header 注入)與 RoE
+        # allowed_methods(非 read_only)情境同樣要擋。
+        if (self.read_only or self.allowed_methods) and any(
+                k.lower() in self._METHOD_OVERRIDE_HEADERS
+                for k in {**(headers or {}), **self.default_headers}):
             rec = InteractionRecord(method, url, None, None, None, None,
                                     blocked_by_readonly=True)
             self.records.append(rec)
@@ -164,19 +198,12 @@ class RedTeamHTTP:
                 rec = InteractionRecord(method, url, None, None, None, None, blocked_by_scope=True)
                 self.records.append(rec)
                 return rec
-        # RoE excluded_paths(如 /logout /delete):命中即不出網,路徑先正規化
-        if self.excluded_paths:
-            from .auth import _normalize_path
-            try:
-                npath = _normalize_path(path)
-            except ValueError:
-                npath = path
-            if any(npath == e or npath.startswith(e.rstrip("/") + "/")
-                   for e in self.excluded_paths):
-                rec = InteractionRecord(method, url, None, None, None, None,
-                                        blocked_by_readonly=True)
-                self.records.append(rec)
-                return rec
+        # RoE excluded_paths(如 /logout /delete):命中即不出網
+        if self._is_excluded_path(path):
+            rec = InteractionRecord(method, url, None, None, None, None,
+                                    blocked_by_readonly=True)
+            self.records.append(rec)
+            return rec
 
         self._throttle()
         # 合併預設標頭(呼叫端顯式標頭優先);--auth-header 由此注入
@@ -196,13 +223,23 @@ class RedTeamHTTP:
                     total += len(chunk)
                 body = b"".join(chunks)
                 status, resp_headers, final_url = resp.status_code, dict(resp.headers), str(resp.url)
-        except (AuthError, httpx.RequestError):
-            # 圍籬在線上攔截(redirect 跳被 hook 拒)→ 記錄為 scope blocked,
-            # 不拋給上層(LLM 看得懂 blocked,程式不該炸)
+        except AuthError:
+            # 圍籬在線上攔截(scope/scheme)→ 記錄為 scope blocked,不拋給上層
             rec = InteractionRecord(method, url, None, None, None, None,
                                     blocked_by_scope=True)
             self.records.append(rec)
             return rec
+        except ReadOnlyError:
+            # 圍籬在線上攔截(read-only/RoE)→ 記錄為 readonly blocked
+            rec = InteractionRecord(method, url, None, None, None, None,
+                                    blocked_by_readonly=True)
+            self.records.append(rec)
+            return rec
+        # Neon 驗證審查 HIGH-1:真實網路錯誤(ConnectError/Timeout/...)必須
+        # 向外拋 —— 舊實作把它們吞成 blocked_by_scope=True,讓 playbook 整本
+        # 中止、web_config 誤報「被 ScopeGuard 攔截」、agent 放棄有效目標。
+        # 呼叫端(playbook/web_config 捕 httpx.HTTPError,agent.call 捕
+        # Exception,cli 捕 Exception)本來就處理傳遞上來的網路錯誤。
         # 憑證鐵律:Authorization/Cookie 的密鑰值不進證據鏈 —
         # 記錄前就地脫敏(報告層 redact() 是第二道,這裡不依賴它)。
         # 自訂 default_headers(--auth-header X-API-Key 等)的鍵名一併遮罩,
@@ -223,3 +260,12 @@ class RedTeamHTTP:
 
 class AuthError(PermissionError):
     pass
+
+
+class ReadOnlyError(PermissionError):
+    """read-only/RoE 圍籬攔截(與 AuthError=scope 攔截區分)。
+
+    Neon 驗證審查 HIGH-1:request() 只捕獲這兩種專屬例外並轉成 blocked
+    記錄;真實 httpx.RequestError(連線拒接/逾時/協定錯誤)向外拋,讓
+    playbook/web_config/agent 的既有錯誤處理路徑恢復作用。
+    """

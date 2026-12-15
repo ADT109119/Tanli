@@ -69,7 +69,8 @@ def test_opener_refuses_cross_host_redirect_with_token(monkeypatch):
         handler.redirect_request(req, None, 302, "Found",
                                  {"Location": "https://attacker.example/x"},
                                  "https://attacker.example/x")
-    assert "cross-host" in str(ei.value)
+    # 驗證審查 MEDIUM-7:訊息含 host:port(cross-origin),比對放寬
+    assert "cross-origin" in str(ei.value) or "cross-host" in str(ei.value)
 
 
 def test_opener_refuses_unsupported_scheme_redirect():

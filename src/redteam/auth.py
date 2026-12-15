@@ -41,11 +41,17 @@ def _normalize_host(host: str) -> str:
 
 def _normalize_path(path: str) -> str:
     """百分比解碼 + POSIX 正規化:消滅 /api/v1/../../admin 與 %2e%2e 穿越。
-    非法字元(反斜線/NUL)直接 raise 讓上層拒絕。"""
+    非法字元(反斜線/NUL)直接 raise 讓上層拒絕。
+
+    Neon 驗證審查 HIGH-4:posixpath.normpath 保留 POSIX 雙斜線特例
+    ("//logout" → "//logout"),而 Nginx/Apache/Flask/Express 皆把 //logout
+    路由至 /logout → excluded_paths 被繞過。正規化後強制收斂前導斜線。
+    """
     decoded = unquote(path or "/")
     if "\\" in decoded or "\x00" in decoded:
         raise ValueError("illegal path characters")
     norm = posixpath.normpath(decoded)
+    norm = "/" + norm.lstrip("/")  # 消滅 // 特例(//logout → /logout)
     if not norm.startswith("/"):
         norm = "/" + norm
     return norm

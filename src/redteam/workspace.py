@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import time
 from dataclasses import dataclass, field
@@ -39,13 +40,16 @@ class Workspace:
     """單一 engagement 的工作區(可重複使用 — 記憶跨會話累加)。"""
     root: Path
     target: str
+    # 驗證審查 HIGH-6:卸載檔預設落盤前脫敏;--full(須簽名憑證)可關
+    redact_offload: bool = True
 
     @classmethod
-    def open(cls, target: str, base: str | Path = "workspaces") -> "Workspace":
+    def open(cls, target: str, base: str | Path = "workspaces",
+             *, redact: bool = True) -> "Workspace":
         root = Path(base) / _slug(target)
         (root / "tool-outputs").mkdir(parents=True, exist_ok=True)
         (root / "notes").mkdir(parents=True, exist_ok=True)
-        return cls(root=root, target=target)
+        return cls(root=root, target=target, redact_offload=redact)
 
     # ---- 大輸出卸載 -----------------------------------------------------
     def offload(self, tool: str, payload: str, keep_head: int = 2200,
@@ -53,11 +57,17 @@ class Workspace:
         """超過閾值 → 寫檔,回傳 head+tail stub + 路徑;否則原樣回傳。"""
         if len(payload.encode("utf-8", "replace")) <= OFFLOAD_THRESHOLD:
             return payload
-        digest = hashlib.sha256(payload.encode("utf-8", "replace")).hexdigest()[:10]
+        # 驗證審查 HIGH-6:原始回應體(>8KB)先前以預設權限未脫敏落盤 —
+        # .env/PEM/JWT 明文進 workspaces/。先脫敏再寫,0600 原子建檔。
+        from .report import redact as _redact
+        disk_payload = _redact(payload, "auto") if self.redact_offload else payload
+        digest = hashlib.sha256(disk_payload.encode("utf-8", "replace")).hexdigest()[:10]
         fname = f"{time.strftime('%Y%m%dT%H%M%S')}-{tool}-{digest}.txt"
         path = self.root / "tool-outputs" / fname
         if not path.exists():  # 同內容不重複寫
-            path.write_text(payload, encoding="utf-8", errors="replace")
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8", errors="replace") as fh:
+                fh.write(disk_payload)
         stub = (payload[:keep_head]
                 + f"\n... [OFFLOADED {len(payload)} chars → {path}"
                 + f" | 完整內容可用 read_tool_output 工具查閱] ...\n"

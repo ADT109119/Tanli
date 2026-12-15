@@ -106,19 +106,26 @@ class _NoCrossHostRedirect(urllib.request.HTTPRedirectHandler):
       - 只允許 http/https 協定(file://、gopher:// 一律拒絕)
     """
 
-    MAX_REDIRECTIONS = 3
+    # urllib 實際讀取小寫 max_redirections(驗證審查 MEDIUM-7:
+    # 大寫版本是無效死屬性,預設 10 跳照跑)
+    max_redirections = 3
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: N802
         old = urllib.parse.urlsplit(req.full_url)
         new = urllib.parse.urlsplit(newurl)
-        if new.scheme not in ("http", "https"):
-            raise urllib.error.URLError(f"refused redirect to unsupported scheme: {new.scheme}")
-        if (old.hostname or "").lower() != (new.hostname or "").lower():
+        # 驗證審查 MEDIUM-7:一律只許 https(降協定與 file:// 等全拒)
+        if new.scheme != "https":
             raise urllib.error.URLError(
-                f"refused cross-host redirect {(old.hostname)} -> {(new.hostname)} "
-                "(防止憑證外洩)")
-        if old.scheme == "https" and new.scheme != "https":
-            raise urllib.error.URLError("refused https->http downgrade redirect")
+                f"refused redirect to non-https scheme: {new.scheme!r}")
+        # MEDIUM-7:只比 hostname 不足 — 同主機不同 port(8443)仍會把
+        # Authorization/apiKey 帶過去,host+port 都要一致
+        old_port = old.port or (443 if old.scheme == "https" else 80)
+        new_port = new.port or 443
+        if ((old.hostname or "").lower() != (new.hostname or "").lower()
+                or old_port != new_port):
+            raise urllib.error.URLError(
+                f"refused cross-origin redirect {old.hostname}:{old_port} -> "
+                f"{new.hostname}:{new_port} (防止憑證外洩)")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
@@ -137,12 +144,17 @@ def _read_capped(resp) -> bytes:
     return data
 
 
-def _open(req, *, timeout: float):
+def _open(req, *, timeout: float = 25.0):
     """本模組唯一的外發出口 — 帶重導向守門與讀取上限。
 
     收在一個函格是為了讓單測能單點打樁(直接 monkeypatch `urlopen` 會繞過
     守門而測不到真實路徑)。回傳 context manager。
+    驗證審查 MEDIUM-7:https 白名單檢查收進出口本身 — 先前只有 _get_json
+    檢查,osv_query 與 version_watch.query_ghsa 直接呼叫 _open 會繞過。
     """
+    url = req.full_url if isinstance(req, urllib.request.Request) else str(req)
+    if urllib.parse.urlsplit(url).scheme != "https":
+        raise ValueError(f"refused non-https endpoint: {url[:80]}")
     return _OPENER.open(req, timeout=timeout)
 
 
@@ -312,9 +324,17 @@ def osv_query(package: str, ecosystem: str, version: str | None = None) -> Looku
             from .cvss import _band as _cvss_band, score_from_vector as _cvss_score
             for s in v.get("severity", []) or []:
                 sc = str(s.get("score") or "") if isinstance(s, dict) else ""
-                if sc.upper().startswith("CVSS:"):
+                # 驗證審查 MEDIUM-2:OSV 常見 CVSS:3.0/ 向量與
+                # Temporal/Environmental 後綴 — score_from_vector 只認
+                # 3.1 base 8 指標。正規化成 3.1 並只取 base 指標。
+                if sc.upper().startswith(("CVSS:3.1/", "CVSS:3.0/")):
+                    parts = sc.split("/")
+                    base_vec = "CVSS:3.1/" + "/".join(
+                        pp for pp in parts[1:]
+                        if pp.split(":", 1)[0] in
+                        {"AV", "AC", "PR", "UI", "S", "C", "I", "A"})
                     try:
-                        sev = _cvss_band(_cvss_score(sc))
+                        sev = _cvss_band(_cvss_score(base_vec))
                         break
                     except (ValueError, KeyError):
                         pass
