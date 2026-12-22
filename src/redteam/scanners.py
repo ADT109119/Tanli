@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .sandbox import DockerSandbox
+from .sandbox import CONTAINER_HARDENING, DockerSandbox
 
 # Official/community hardened images per scanner
 IMAGES = {
@@ -62,11 +62,8 @@ def target_is_local(target: str) -> bool:
         return False
 
 
-# Container hardening applied to every scanner container (spec §3.1):
-# drop all Linux capabilities, forbid privilege escalation, cap pids.
-HARDENING = ["--cap-drop", "ALL",
-             "--security-opt", "no-new-privileges:true",
-             "--pids-limit", "512"]
+# Re-export unified container hardening list (spec §3.1) for backwards compatibility.
+HARDENING = CONTAINER_HARDENING
 
 
 class ScannerBridge:
@@ -257,8 +254,16 @@ class ScannerBridge:
         # 只殺客戶端,daemon 上的容器會繼續活著轟炸目標。逾時時以
         # `docker rm -f <name>` 真正終結容器,--rm 負責事後清掉殘殼。
         cname = f"tanli-{job.scanner}-{job.job_id}"
-        # docker run --rm <hardening> --network <net> --memory --cpus <image> <args>
-        cmd = ["docker", "run", "--rm", "--name", cname, *HARDENING]
+        # docker run --rm <hardening> --memory --cpus --network <net> <image> <args>
+        # ZAP needs a higher memory floor (2g) than default sandbox mem (512m);
+        # nuclei/sqlmap inherit self.sandbox.mem and all scanners get --cpus.
+        mem_limit = "2g" if job.scanner == "zap" else self.sandbox.mem
+        cmd = [
+            "docker", "run", "--rm", "--name", cname,
+            *HARDENING,
+            "--memory", mem_limit,
+            "--cpus", str(self.sandbox.cpu),
+        ]
         # Network policy (spec §3.1: egress restricted to target network):
         #  - explicit --network always wins (operator-wired target CIDR net);
         #  - local (127.0.0.0/8 / localhost) targets: host network so the
@@ -322,7 +327,6 @@ class ScannerBridge:
                 "api": "zap-api-scan.py",
             }.get(getattr(job, "mode", "baseline"), "zap-baseline.py")
             cmd += [
-                "--memory", "2g",
                 "-v", f"{wrk}:/zap/wrk",
                 "--entrypoint", script,
             ]

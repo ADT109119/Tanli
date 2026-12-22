@@ -138,7 +138,7 @@ Agent context control: `--context-window 0` (default: no limit; when set, uses A
 
 ## Authorization model
 
-The default scope is limited to `localhost` / `127.0.0.1` / `example.com`. Operating against any internal or external target requires a signed credential:
+The default scope is limited to loopback (`localhost` / `127.0.0.1` / `::1`). Operating against any internal or external target requires a signed credential:
 
 ```bash
 # Issue an authorization credential with an Ed25519 private key

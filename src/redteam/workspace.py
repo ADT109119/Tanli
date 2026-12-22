@@ -35,6 +35,25 @@ def _slug(target: str) -> str:
     return s[:60] or "target"
 
 
+def _write_private(path: Path, text: str) -> None:
+    """Atomic 0o600 file creation/overwrite so workspace artifacts never inherit loose umask."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8", errors="replace") as fh:
+        fh.write(text)
+
+
+def _redact_obj(obj: Any) -> Any:
+    """Recursively redact secret strings inside nested JSON structures without breaking schema."""
+    from .report import redact as _redact
+    if isinstance(obj, str):
+        return _redact(obj, "auto")
+    if isinstance(obj, list):
+        return [_redact_obj(item) for item in obj]
+    if isinstance(obj, dict):
+        return {k: _redact_obj(v) for k, v in obj.items()}
+    return obj
+
+
 @dataclass
 class Workspace:
     """單一 engagement 的工作區(可重複使用 — 記憶跨會話累加)。"""
@@ -65,9 +84,7 @@ class Workspace:
         fname = f"{time.strftime('%Y%m%dT%H%M%S')}-{tool}-{digest}.txt"
         path = self.root / "tool-outputs" / fname
         if not path.exists():  # 同內容不重複寫
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8", errors="replace") as fh:
-                fh.write(disk_payload)
+            _write_private(path, disk_payload)
         stub = (payload[:keep_head]
                 + f"\n... [OFFLOADED {len(payload)} chars → {path}"
                 + f" | 完整內容可用 read_tool_output 工具查閱] ...\n"
@@ -85,7 +102,7 @@ class Workspace:
         """
         p = Path(path_str).resolve()
         allowed = (self.root / "tool-outputs").resolve()
-        if not str(p).startswith(str(allowed) + "/") or not p.is_file():
+        if not p.is_relative_to(allowed) or not p.is_file():
             raise ValueError(f"僅允許讀取 {allowed}/ 下的卸載檔")
         text = p.read_text(encoding="utf-8", errors="replace")
         if not pattern:
@@ -117,7 +134,10 @@ class Workspace:
         if not name.endswith(".md"):
             name += ".md"
         p = self.root / "notes" / name
-        p.write_text(content, encoding="utf-8")
+        if self.redact_offload:
+            from .report import redact as _redact
+            content = _redact(content, "auto")
+        _write_private(p, content)
         return str(p)
 
     # ---- 跨會話記憶(EvoGraph-lite)-------------------------------------
@@ -136,8 +156,8 @@ class Workspace:
                 "probes": [], "lessons": []}
 
     def save_memory(self, mem: dict[str, Any]) -> None:
-        self._mem_path().write_text(
-            json.dumps(mem, ensure_ascii=False, indent=1), encoding="utf-8")
+        payload = _redact_obj(mem) if self.redact_offload else mem
+        _write_private(self._mem_path(), json.dumps(payload, ensure_ascii=False, indent=1))
 
     def append_session(self, findings: list[dict], probes: list[dict],
                        lessons: list[str], summary: str) -> dict[str, Any]:

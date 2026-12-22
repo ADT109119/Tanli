@@ -1014,8 +1014,12 @@ def run_agent(tools: AgentTools, brain, *, goal: str, max_steps: int = 30,
         # 立即提醒落檔,否則成果不會進報告(step41 教訓:說出發現卻沒立案)
         if (not finding_nagged and not result.findings
                 and tool != "add_finding"
-                and re.search(r"重大發現|重大線索|重大线索|真實(資料|紀錄|回應)|成功取得",
-                              thought or "", re.I)):
+                and re.search(
+                    r"重大發現|重大線索|重大线索|真實(資料|紀錄|回應)|成功取得"
+                    r"|critical finding|major finding|confirmed vulnerability"
+                    r"|successfully extracted|dumped (?:records|credentials|data)"
+                    r"|leaked (?:secret|token|credential|key)",
+                    thought or "", re.I)):
             finding_nagged = True
             echo += ("\n[⚠ 你聲稱了重大發現但尚未 add_finding。若該觀察值得進報告,"
                      "下一步請立即 add_finding(title/severity/description/evidence"

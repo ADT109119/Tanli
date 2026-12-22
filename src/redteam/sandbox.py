@@ -12,6 +12,14 @@ import subprocess
 import uuid
 from dataclasses import dataclass, field
 
+# Container hardening applied to every Docker sandbox & scanner container (spec §3.1):
+# drop all Linux capabilities, forbid privilege escalation, cap pids.
+CONTAINER_HARDENING: list[str] = [
+    "--cap-drop", "ALL",
+    "--security-opt", "no-new-privileges:true",
+    "--pids-limit", "512",
+]
+
 
 @dataclass
 class SandboxResult:
@@ -56,6 +64,7 @@ class DockerSandbox:
         cname = f"tanli-sbx-{job_id}"
         docker_cmd = [
             "docker", "run", "--rm", "--name", cname,
+            *CONTAINER_HARDENING,
             "--network", self.network or "host",
             "--memory", self.mem, "--cpus", str(self.cpu),
             "-v", f"{workdir}:/work", "-w", "/work",
@@ -88,6 +97,7 @@ class DockerSandbox:
         try:
             proc = await asyncio.create_subprocess_exec(
                 "docker", "run", "--rm", "--name", cname,
+                *CONTAINER_HARDENING,
                 "--network", self.network or "host",
                 "--memory", self.mem, "--cpus", str(self.cpu),
                 self.IMAGE, *cmd,

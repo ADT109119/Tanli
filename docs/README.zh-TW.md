@@ -136,7 +136,7 @@ Agent 上下文控制：`--context-window 0`（預設不限；設定後以 API �
 
 ## 授權模型 (Authorization)
 
-預設 Scope 僅限 `localhost` / `127.0.0.1` / `example.com`。對任何內網或外部目標運作，需簽發簽名憑證：
+預設 Scope 僅限本機 loopback（`localhost` / `127.0.0.1` / `::1`）。對任何內網或外部目標運作，需簽發簽名憑證：
 
 ```bash
 # 以 Ed25519 私鑰簽發授權憑證
