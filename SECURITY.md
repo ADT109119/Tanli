@@ -6,7 +6,7 @@
 
 - Only test systems you have **explicit written authorization** to test.
 - Unauthorized scanning/attacking is **illegal** in most jurisdictions.
-- Default scope is **localhost-only** (`127.0.0.1`, `localhost`, `example.com`).
+- Default scope is **loopback-only** (`127.0.0.1`, `localhost`, `::1`).
 - Accessing internal/external targets requires a **signed authorization credential** (JWS). See below.
 
 ## Authorization Model

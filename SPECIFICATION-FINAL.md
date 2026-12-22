@@ -248,7 +248,7 @@ Enum schema/introspection → 夾帶 `role=admin` → GraphQL alias/批次放大
 ### 5.1 授權與隔離
 - **授權 + 範圍雙驗證**：書面授權令牌 (`--authorization-token`) + **Target Scope Statement 強制填寫**，缺少則拒絕啓動。
 - **默認範圍 vs 簽名憑證的優先序**（釐清 §12.2 矛盾）：
-  - **未籤核狀態（無有效簽名憑證）**：強制退回到 **localhost-only** 默認（`localhost`/`127.0.0.1`/`example.com`），無論 Scope Statement 寫什麼均不生效。
+  - **未籤核狀態（無有效簽名憑證）**：強制退回到 **loopback-only** 默認（`localhost`/`127.0.0.1`/`::1`），無論 Scope Statement 寫什麼均不生效。
   - **僅當 Scope Statement 的 targets 被合法簽名憑證覆蓋（§5.1.1 驗籤通過）**，聲明範圍才生效並允許訪問 `10.0.0.0/24` 等內網目標。
   - 即：**簽名憑證是範圍生效的前置條件**，Scope 聲明 + 簽名兩者缺一不可，否則一律限 localhost。
 - **Target Scope Statement schema**（機器可驗證，非僅文件審查）：
@@ -518,7 +518,7 @@ MVP 交付為一個 Markdown 報告文件（`report_<target>_<timestamp>.md`）�
      - L2 (本地)：用戶自有 payload 擴展目錄，不入 repo。
    - **L1 存取留痕**（補充）：每次 L1 submodule 拉取記錄審計（誰、何時、哪張簽名憑證 kid、拉取的 payload 庫版本 hash），寫入審計日誌，供事後追溯。
    - 真實/高危 Payload 也可通過外部拉取 (nuclei templates) + hash 校驗。
-2. **默認目標限制**：默認 target 僅限 `localhost` / `127.0.0.1` / `example.com`，掃描外部需顯式合法性聲明。
+2. **默認目標限制**：默認 target 僅限 `localhost` / `127.0.0.1` / `::1`（loopback），掃描外部需顯式合法性聲明。
 3. **免責聲明 + README 警告**：明確「僅用於授權測試，未經授權攻擊非法」。
 4. **SECURITY.md / CONTRIBUTING.md**：漏洞披露流程 + 貢獻者安全指南。
 5. **授權隔離**：sqlmap (GPLv2) 等 GPL 工具僅經 subprocess/容器調用，不 import，保 Apache 2.0 獨立。(見 §7.1)

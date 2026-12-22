@@ -1,7 +1,7 @@
 ---
 name: tanli-redteam
 description: "Use when you need to run an authorized security assessment with the Tanli (探驪) autonomous red-team agent: fingerprinting, CVE intelligence, WAF-aware probing, and structured reports. Covers setup, RoE discipline, credential flow, agent tuning, and real-world pitfalls."
-version: 1.1.3
+version: 1.1.4
 license: Apache-2.0
 ---
 
@@ -25,7 +25,7 @@ license: Apache-2.0
 
 ```bash
 git clone https://github.com/ADT109119/Tanli && cd Tanli
-python3.11 -m venv .venv && .venv/bin/pip install -e .
+python3.11 -m venv .venv && .venv/bin/pip install -e ".[llm]"   # agent 模式需要 llm extra(OpenAI SDK)
 .venv/bin/tanli self-test        # 必須全綠（本地靶場、無 Docker、無 LLM key）
 ```
 
@@ -171,6 +171,11 @@ Brain 取樣覆寫（gateway 調參用）：`REDTEAM_AGENT_TEMPERATURE`、`REDTE
     只取前 400 字。把「嚴禁……」這類煞車句放在超長步驟尾端,YAML 裡還在、agent
     卻永遠看不到——等於紅線失效。寫/改劇本時先拆步,再用測試斷言紅線句確實出現在
     render 輸出內(見 tests/test_zeroday_batch_five_distillation.py 的截斷守門測試)。
+19. **`tanli agent` 需要 llm extra**:自主 agent 的大腦依賴 OpenAI SDK,只用
+    `pip install -e .` 基礎安裝會在啟動時以「Agent brain 不可用:No module named
+    'openai'」直接退出。安裝時用 `pip install -e ".[llm]"`(PyPI 安裝用
+    `pip install "tanli[llm]"`);只跑 `run`/`scan` 時基礎安裝即可(judge 會自動
+    降級為確定性規則)。
 
 ## 7. LLM 應用目標（第二軌道）
 
