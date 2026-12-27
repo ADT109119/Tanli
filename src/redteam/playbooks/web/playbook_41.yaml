@@ -4,7 +4,7 @@ owasp: A01/A08 (繞過授權檢查+軟體與資料完整性失敗)
 target_type: web_service
 phase: inject
 payload_policy: methodology-only
-side_effect_free: true
+side_effect_free: false   # 誠實標記:verify 步驟用自有帳號觸發密碼重設信=真實外發通知與狀態變更,非零副作用;302 出境探測本身唯讀
 
 summary: >
   新變體族:web-010 只覆蓋 OAuth redirect_uri 分支,本劇本收「獨立於 OAuth 流程

@@ -1,5 +1,7 @@
 """knowledge(Playbook 知識庫)與 agent get_playbook 工具測試。"""
 
+import json
+
 import pytest
 
 from redteam.agent import AgentTools, run_agent
@@ -126,3 +128,32 @@ def test_agent_tool_count_includes_playbook(tools):
     # dispatch 走 _t_get_playbook 且 schema/實作參數名一致
     tr = tools.call("get_playbook", {"owasp": "LLM08"})
     assert tr.ok and "llm-002" in str(tr.data)
+
+
+def test_agent_get_playbook_catalog_covers_all_ids_under_message_cap(tools, lib):
+    """H-1 回歸:完整 dict 版目錄序列化逾 9.5KB,被 4000 上限截斷致 31/57 本
+    隱形——精簡目錄每行 id | 名稱 | target_type 必須全數落在 6000 上限內。"""
+    tr = tools.call("get_playbook", {})
+    assert tr.ok
+    # _kb 還含使用者注入技能(~/.tanli/skills),故只斷言內建庫全數涵蓋
+    assert tr.data["count"] >= len(lib)
+    for d in lib:
+        assert d.id in tr.data["catalog"], f"{d.id} 不在精簡目錄內"
+    assert len(json.dumps(tr.data, ensure_ascii=False, default=str)) <= 6000
+
+
+def test_agent_get_playbook_query_returns_compact_hits(tools):
+    """H-1 回歸:查詢回傳全文 4 本 render 逾 10KB,第 2-4 本被截成壞 JSON——
+    必須回精簡命中清單(摘要截 120 字),引導以 id 精準取單本。"""
+    tr = tools.call("get_playbook", {"query": "盲注"})
+    assert tr.ok
+    assert "hits" in tr.data and "playbooks" not in tr.data
+    assert tr.data["hits"][0]["id"] == "web-006"
+    assert all(len(h["summary"]) <= 120 for h in tr.data["hits"])
+    assert len(json.dumps(tr.data, ensure_ascii=False, default=str)) <= 6000
+
+
+def test_longest_playbook_render_fits_message_cap(lib):
+    """單本 id 查詢不截斷的下限:最長 render 必須落在 6000 訊息上限內,
+    否則尾段 note/reference 煞車會被靜默切掉。"""
+    assert max(len(d.render()) for d in lib) < 6000

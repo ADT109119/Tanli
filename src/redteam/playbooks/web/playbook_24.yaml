@@ -4,7 +4,7 @@ owasp: A01 (跨站請求偽造;2025 架構下屬存取控制/識別認證交界)
 target_type: web_service
 phase: verify
 payload_policy: methodology-only
-side_effect_free: true
+side_effect_free: false   # 誠實標記:缺 token 重放一旦被受理即完成真實狀態變更,verify 於本地靶場重現狀態變更,非零副作用
 
 summary: >
   操作者文件提煉。CSRF 與 XSS 互為鏡像:XSS 濫用『使用者對伺服器的信任』,
@@ -22,7 +22,7 @@ summary: >
 
 steps:
   - recon: "狀態變更端點清單(被動):從前端 JS 找 POST/PUT/DELETE 呼叫——哪些帶 CSRF token 欄位?哪些只靠 cookie(無 token)?GET 請求中是否有改變狀態者(線索:確認連結帶 ?action=delete 之類)。"
-  - probe: "防護存在性檢查(零副作用):對狀態變更端點送『移除 CSRF token 欄位』的重放請求(讀取類)或觀察 403 特徵——缺 token 仍被受理(在自有帳號範圍內)= 防護缺失證據。嚴禁對任何非自有帳號做實際表單偽造。"
+  - probe: "防護存在性檢查:對狀態變更端點送『移除 CSRF token 欄位』的重放請求——一旦被受理即完成真實狀態變更,故僅限自有帳號單發、命中即停;或觀察 403 特徵——缺 token 仍被受理(在自有帳號範圍內)= 防護缺失證據。嚴禁對任何非自有帳號做實際表單偽造。"
   - probe: "SameSite/CORS 配置盤點(被動):Set-Cookie 有無 SameSite 屬性(Lax/Strict/None+Secure);Access-Control-Allow-Origin 是否反射任意 Origin 且 Allow-Credentials: true(= 跨站讀取 + 憑證附隨,比 CSRF 更糟的直接資料外洩面)。兩項都是純標頭審查,零投遞。"
   - verify: "完整 POC 僅在自有雙帳號+自有誘導頁(本地靶場)重現:受害者帳號(自有)訪本地偽造頁 -> 觀察狀態變更成功。證據=請求封包+狀態前後對照,禁止使用真實網域承載誘導頁。"
   - note: "報告要點:CSRF 的價值由『可偽造的動作』決定——改密碼/改信箱/綁定社交帳號(帳號接管鏈) >> 點讚/加購物車。敘述公式:『在[瀏覽器/認證模型]條件下,誘使[已登入受害者]觸發[端點]即可完成[動作],無需用戶任何輸入』。"

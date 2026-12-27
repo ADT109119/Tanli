@@ -4,7 +4,7 @@ owasp: API1/API2/API4 (OWASP API Security Top10 2023) + A01
 target_type: web_service
 phase: verify
 payload_policy: methodology-only
-side_effect_free: true
+side_effect_free: false   # 誠實標記:verify 於自有雙帳號環境實際匿名發信,收件帳號會收到真實訊息並留稽核紀錄,非零副作用;probe 以收件人=自有帳號觀察,不向非自有帳號投遞
 
 summary: >
   操作者案例提煉(過往專案實測):發信 API 未做身份驗證,且收件人 user_id

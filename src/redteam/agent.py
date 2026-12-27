@@ -425,22 +425,37 @@ class AgentTools:
         if self._kb is None:
             # 內建 playbook + 使用者注入的 markdown 技能(~/.tanli/skills)
             self._kb = kb_load() + load_user_skills()
+
+        def _compact_catalog() -> str:
+            # 精簡目錄(每行 id | 名稱 | target_type):完整 dict 版目錄
+            # 序列化逾 9.5KB,會被訊息上限截斷、31/57 本隱形——每行
+            # 約 55 字,59 本約 3.3KB,全數落在訊息上限內。
+            return "\n".join(
+                f"{row['id']} | {str(row['name'])[:34]} | {row.get('target_type', '')}"
+                for row in kb_catalog(self._kb))
+
         if id:
             doc = kb_get(self._kb, id)
             if doc is None:
-                return ToolResult(False, {"catalog": kb_catalog(self._kb)},
+                return ToolResult(False, {"catalog": _compact_catalog()},
                                   f"playbook id 不存在:{id}(見 catalog 選一個)")
             return ToolResult(True, {"playbook": doc.render(), "source": doc.source})
         hits = kb_search(self._kb, query=query, owasp=owasp, target_type=target_type)
         if not (query or owasp or target_type):
-            return ToolResult(True, {"catalog": kb_catalog(self._kb),
+            return ToolResult(True, {"catalog": _compact_catalog(),
                                      "count": len(self._kb)},
                               "目錄;用 id 取完整步驟,或 query/owasp 過濾")
         if not hits:
-            return ToolResult(True, {"catalog": kb_catalog(self._kb)},
+            return ToolResult(True, {"catalog": _compact_catalog()},
                               "無符合項;看目錄改用 id")
+        # 命中清單而非全文:4 本 render 序列化逾 10KB,第 2-4 本會被
+        # 訊息上限截成壞 JSON——摘要截 120 字引導 agent 以 id 精準取單本。
         return ToolResult(True, {"count": len(hits),
-                                 "playbooks": [d.render() for d in hits[:4]]})
+                                 "hits": [{"id": d.id, "name": d.name,
+                                           "owasp": d.owasp,
+                                           "summary": d.summary[:120]}
+                                          for d in hits[:12]]},
+                          "命中清單;用 id 取完整步驟")
 
     def _t_read_tool_output(self, path: str, offset: int = 0,
                             limit: int = 6000, pattern: str | None = None,
@@ -1027,7 +1042,9 @@ def run_agent(tools: AgentTools, brain, *, goal: str, max_steps: int = 30,
         messages.append({"role": "user", "content": (
             f"[tool {tool} -> {'OK' if obs.ok else 'FAIL'}] "
             f"{obs.note + ' | ' if obs.note else ''}"
-            f"{json.dumps(obs.data, ensure_ascii=False, default=str)[:4000] if obs.data is not None else ''}"
+            # 上限 6000:最長單本 render 約 4.6KB,4000 會靜默切掉尾段
+            # note/reference 煞車;目錄與查詢命中已改精簡清單,不靠提高上限硬塞。
+            f"{json.dumps(obs.data, ensure_ascii=False, default=str)[:6000] if obs.data is not None else ''}"
             f"\n(remaining: {max_steps - step_i - 1} steps, "
             f"{tools.max_probes - tools.probe_count} probes, "
             + (f"~{max(token_budget - result.tokens, 0)} tokens)" if token_budget
