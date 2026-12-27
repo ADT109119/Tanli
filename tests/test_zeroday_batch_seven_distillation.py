@@ -118,4 +118,4 @@ def test_總數():
     ids = [d.id for d in lib]
     assert len(ids) == len(set(ids)), "id 重複"
     web = [i for i in ids if i.startswith("web-")]
-    assert len(web) == 46 and len(ids) == 57  # 46 web + 11 llm
+    assert len(web) == 48 and len(ids) == 59  # 48 web + 11 llm(第八批 web-052/053)

@@ -1,9 +1,11 @@
 id: web-048
 name: "不安全反序列化的外部訊號盤點:序列化資料承載面、無效標記的錯誤訊息差分與 gadget 來源清點(嚴禁構造 payload)"
 owasp: A05 (安全配置錯誤) + A08 (軟體與資料完整性失敗) + CWE-502
+target_type: web_service
+payload_policy: methodology-only
 side_effect_free: false   # 誠實標記(沿用 web-006/035 標準):發送無效標記與型別邊界差分會觸發伺服器解析例外與日誌記錄,非零副作用;但本劇嚴禁構造可執行 payload、嚴禁組鏈
 phase: recon
-tags: [deserialization, gadget-chain, unserialize, error-message-differential, supply-chain, roe-brake, hitcon-zeroday]
+tags: [deserialization, gadget-chain, unserialize, error-message-differential, supply-chain, roe-brake, public-disclosure]
 summary: >-
   框架層注入(SQLi/SSTI)在多數 playbook 有覆蓋,反序列化這條注入面全庫先前完全空白。它的利用鏈長, 但外部訊號很便宜:PHP 的 O: 字串與 s:N: 長度前綴、Java 的 rO0AB 開頭 Base64、 .NET 的 [assembly 型別宣告——這些外形本身就可立案。第二條訊號是錯誤訊息差分:以「自己產生的無效標記」 觀察回傳的 unserialize 失敗、型別不符、ClassNotFound 與堆疊軌跡洩漏,等於站方告訴你反序列化 發生在哪個參數(該步驟非零副作用,見 side_effect_free 註記)。第三條是 gadget 來源清點 (純供應鏈情報)。RoE 煞車:嚴禁構造或投遞任何 payload,含號稱「無害」的帶外回連鏈。
 steps:

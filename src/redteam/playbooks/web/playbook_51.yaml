@@ -1,9 +1,11 @@
 id: web-051
 name: "敏感帳戶狀態變更的意圖證明缺失:step-up 驗證盤點與低危缺陷乘積定級"
 owasp: A07 (認證失敗) + A04 (不安全設計) + CWE-287 (不當認證) / CWE-620
+target_type: web_service
+payload_policy: methodology-only
 side_effect_free: true   # 誠實標記:只被動抽取前端請求外形做缺欄位判定(發包數=0),嚴禁實際送出任何變更請求(含自有帳號)
 phase: recon
-tags: [step-up-authentication, intent-proof, password-change, low-severity-multiplication, xss-to-action-matrix, roe-brake, hitcon-zeroday]
+tags: [step-up-authentication, intent-proof, password-change, low-severity-multiplication, xss-to-action-matrix, roe-brake, public-disclosure]
 summary: >-
   RoE 煞車(最高優先):嚴禁實際送出任何帳戶狀態變更請求——變更密碼/信箱/手機/綁定/刪帳號, 包含自有帳號(改了站方照樣收到通知與稽核紀錄)。本劇找的是「意圖證明缺失」:敏感寫入端點 不驗現行密碼/OTP/第二步,修復對象是 step-up 意圖證明,與 web-024 的 CSRF(缺 token+需誘導頁) 是不同的洞。第二個新軸是低危缺陷乘積定級:同站兩個各自低危的缺陷互為前提(免驗密變更端點 × 個人設定頁 XSS 自帶環境憑證可達)=造訪者帳戶接管(ATO),乘積才嚴重——報告以乘積敘事寫,禁止把兩案各自結案為低危。受害族:任何有「個人設定」頁的會員/校園/公部門系統。
 steps:

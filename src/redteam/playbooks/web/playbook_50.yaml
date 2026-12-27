@@ -1,9 +1,11 @@
 id: web-050
 name: "工作階段生命週期遷移軸盤點:逾時／登出／憑證輪換後的存取控制殘留(三時點差分)"
 owasp: A07 (認證失敗) + A01 (存取控制失效) + CWE-613 (不足的會話有效期)
+target_type: web_service
+payload_policy: methodology-only
 side_effect_free: true   # 誠實標記:自有測試帳號於唯讀端點單發差分,無破壞性寫入;但若採滑動續期,重放命中客觀上會更新後端時間戳(復活本應消亡的狀態),故嚴禁併發與連續重放,單發受控驗證
 phase: recon
-tags: [session-lifecycle, session-fixation-adjacent, stale-credential-replay, spa-state, roe-brake, hitcon-zeroday]
+tags: [session-lifecycle, session-fixation-adjacent, stale-credential-replay, spa-state, roe-brake, public-disclosure]
 summary: >-
   RoE 煞車(最高優先):只重放自己發出的憑證,嚴禁對他人工作階段製造狀態(登出/失效皆他人紅線)、 嚴禁併發大量請求探測。既有本子把認證狀態當布林值:web-036 測未登入態、web-046 測已認證態、 web-025 測驗證服務 fail-open——共同盲點是時間軸上的第三態:工作階段已逾時/已登出/憑證已輪換後, 舊憑證的請求仍被放行,或 SPA 前端以本地 token 自認登入、後端只驗 token 外形不驗工作階段狀態 (web-035 講 JWT 演算法缺陷,不講失效語意)。受害族:時效性報名/選才/審查系統(使用者跨日久留、 回填表單)與校院/公部門入口網站。根因=工作階段生命週期由前端認知,後端只做存在性檢查。
 steps:

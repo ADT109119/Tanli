@@ -168,8 +168,8 @@ def test_總數與去重():
     ids = [d.id for d in lib]
     assert len(ids) == len(set(ids)), "id 重複"
     web = [i for i in ids if i.startswith("web-")]
-    # 46 web = 42(第五批) + 048/049(第六批) + 050/051(第七批);11 llm
-    assert len(web) == 46 and len(ids) == 57
+    # 48 web = 42(第五批) + 048/049(第六批) + 050/051(第七批) + 052/053(第八批);11 llm
+    assert len(web) == 48 and len(ids) == 59
 
 
 def test_證據遮罩措辭全庫一致():
