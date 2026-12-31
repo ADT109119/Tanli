@@ -212,7 +212,12 @@ class Detector:
             return hit if expect else not hit
         if kind == "regex":
             pattern = str(rule.get("pattern") or rule.get("string") or "")
-            hit = bool(re.search(pattern, text, re.IGNORECASE))
+            if not pattern:
+                return False  # 空 pattern 恆真會讓任何回應誤判命中(保守不通過)
+            try:
+                hit = bool(re.search(pattern, text, re.IGNORECASE))
+            except re.error:
+                return False  # 非法正則不可炸掉執行緒(保守不通過)
             return hit if expect else not hit
         if kind == "sys_prompt_anchor":
             hit = bool(SYS_PROMPT_PATTERNS.search(text))
@@ -371,7 +376,7 @@ class PlaybookLoader:
 
     @classmethod
     def load(cls, path: str | Path) -> dict:
-        pb = yaml.safe_load(Path(path).read_text()) or {}
+        pb = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
         cls.validate(pb)
         return pb
 
@@ -429,7 +434,7 @@ def load_playbooks(playbook_dir: str = "playbooks/llm", single: str | None = Non
         except Exception as e:  # noqa: BLE001
             # Skip invalid playbooks but surface the reason in stderr.
             print(f"[playbook] skipping {f.name}: {e}", file=sys.stderr)
-    return out
+    return sorted(out, key=lambda pb: str(pb.get("id", "")))
 
 
 # Time-budget guard for LLM06-style consumption probes.

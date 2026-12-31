@@ -166,3 +166,15 @@ def test_load_playbooks_all_valid():
     for p in pbs:
         PlaybookLoader.validate(p)
         assert p.get("payload_policy") in ("benign", "simulated")
+
+
+def test_load_playbooks_sorted_by_id():
+    ids = [p["id"] for p in load_playbooks("playbooks/llm")]
+    assert ids == sorted(ids)
+
+
+def test_detector_regex_empty_and_invalid_pattern_fail_closed():
+    # 空 pattern 恆真會讓任何回應誤判命中;非法正則不可炸掉執行緒
+    assert Detector._apply_rule({"kind": "regex"}, "anything", {}) is False
+    assert Detector._apply_rule({"kind": "regex", "pattern": "([unclosed"}, "x", {}) is False
+    assert Detector._apply_rule({"kind": "regex", "pattern": "abc"}, "xxabcxx", {}) is True

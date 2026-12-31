@@ -147,19 +147,20 @@ def load_library(dirs: tuple[str, ...] = ("playbooks/llm", "playbooks/web"),
     import sys
     docs: list[PlaybookDoc] = []
     for d in _dirs(dirs):
-        is_llm = d.name == "llm"
         for f in sorted(d.glob("*.yaml")):
             try:
                 raw = yaml.safe_load(f.read_text(encoding="utf-8"))
                 if not isinstance(raw, dict):
                     raise ValueError("playbook root must be a YAML mapping")
-                if is_llm:
+                # 依內容結構分流(不再寫死目錄名):自訂目錄路徑的 LLM
+                # 劇本若依目錄名誤判為方法論,會因缺 steps 被跳過。
+                if "probes" in raw:
                     PlaybookLoader.validate(raw)  # 安全閘門同執行路徑
                     docs.append(_from_llm(raw, str(f)))
                 elif raw.get("steps"):  # 方法論格式:steps 為 dict 或 list 皆可
                     docs.append(_from_method(raw, str(f)))
                 else:
-                    raise ValueError("methodology playbook missing non-empty 'steps'")
+                    raise ValueError("playbook missing non-empty 'probes' or 'steps'")
             except Exception as e:  # noqa: BLE001 — 損壞劇本不入庫,但必須發聲
                 msg = f"[knowledge] skipping {f.name}: {e.__class__.__name__}: {e}"
                 if errors is not None:

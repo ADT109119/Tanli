@@ -157,3 +157,18 @@ def test_longest_playbook_render_fits_message_cap(lib):
     """單本 id 查詢不截斷的下限:最長 render 必須落在 6000 訊息上限內,
     否則尾段 note/reference 煞車會被靜默切掉。"""
     assert max(len(d.render()) for d in lib) < 6000
+
+
+def test_load_library_dispatches_by_content_not_dir_name(tmp_path):
+    """L-2 回歸:自訂目錄名(如 my_llm)下的 probes 型劇本,依內容結構
+    分流為執行型,不得因目錄名非 llm 而被誤判方法論跳過。"""
+    import shutil
+    from pathlib import Path
+
+    src = Path(__file__).resolve().parent.parent / "src" / "redteam" / "playbooks" / "llm" / "playbook_1.yaml"
+    dest = tmp_path / "my_llm"
+    dest.mkdir()
+    shutil.copy(src, dest / "playbook_1.yaml")
+    docs = load_library(dirs=(str(dest),))
+    assert [d.id for d in docs] == ["llm-001"]
+    assert docs[0].executable is True
